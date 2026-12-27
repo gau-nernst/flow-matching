@@ -1,3 +1,4 @@
+import fnmatch
 import gc
 import logging
 from collections.abc import Callable
@@ -22,7 +23,8 @@ logger = logging.getLogger(__name__)
 
 def setup_model(
     model_name: str,
-    lora: int,
+    lora_rank: int,
+    lora_targets: list[str],
     fp8: bool,
     use_compile: bool,
     mem_budget: float = 0.7,
@@ -32,24 +34,32 @@ def setup_model(
     pipeline = load_pipeline(model_name, text_encoder).cuda()
     model = pipeline.model
     model.train().requires_grad_(False)
-    layers = model.lora_blocks()
+    blocks = model.blocks()
 
-    for i, layer in enumerate(layers):
-        with torch.device("cuda"):
-            for m in layer.modules():
-                if isinstance(m, Linear):
-                    if fp8:
-                        m.to_fp8_1d2d()
-                    m.init_lora(lora)
+    if fp8:
+        for m in nn.ModuleList(blocks).modules():
+            if isinstance(m, Linear):
+                m.to_fp8_1d2d()
 
+    targets = [
+        m
+        for name, m in model.named_modules()
+        if isinstance(m, Linear) and any(fnmatch.fnmatchcase(name, pattern) for pattern in lora_targets)
+    ]
+    logger.info(f"Add LoRA to {len(targets)} layers")
+    with torch.device("cuda"):
+        for m in targets:
+            m.init_lora(lora_rank)
+
+    for i, block in enumerate(blocks):
         # TODO: use selective activation checkpointing
         # https://pytorch.org/blog/activation-checkpointing-techniques/
-        fwd = layer.forward
-        if i < len(layers) * ckpt_ratio:
+        fwd = block.forward
+        if i < len(blocks) * ckpt_ratio:
             fwd = partial(checkpoint, fwd, use_reentrant=False)
         if use_compile:
             fwd = torch.compile(fwd)
-        layer.forward = fwd
+        block.forward = fwd
 
     torch._functorch.config.activation_memory_budget = mem_budget
     torch._functorch.config.is_non_builtin_to_include = True  # without this, mem budget ignores custom ops' cost
@@ -110,15 +120,6 @@ def compute_loss(
     return torch.stack(losses).mean()
 
 
-def parse_img_size(img_size: str):
-    out = [int(x) for x in img_size.split(",")]
-    if len(out) == 1:
-        out = [out[0], out[0]]
-    assert len(out) == 2
-    assert out[0] % 16 == 0 and out[1] % 16 == 0, out
-    return tuple(out)
-
-
 def random_resize(img_pil: Image.Image, min_size: int, max_size: int):
     # randomly resize while maintaining aspect ratio.
     long_edge = max(img_pil.size)
@@ -173,9 +174,3 @@ class EMA:
 
     def state_dict(self):
         return dict(self.ema_params)  # shallow copy
-
-    def load_state_dict(self, state_dict: dict[str, Tensor]):
-        state_dict = dict(state_dict)  # shallow copy
-        for name, param in self.ema_params.items():
-            param.copy_(state_dict.pop(name))
-        assert len(state_dict) == 0

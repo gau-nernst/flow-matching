@@ -296,11 +296,11 @@ def load_model(model_name: str, fp8: bool = False):
 
 
 def _quantize_fp8() -> None:
-    # same as training (train_utils.setup_model): block-FP8 weights for Linears in LoRA blocks
+    # same as training (train_utils.setup_model): block-FP8 weights for Linears in blocks
     model = PIPELINE.model
-    if not hasattr(model, "lora_blocks"):
+    if not hasattr(model, "blocks"):
         raise HTTPException(status_code=400, detail="FP8 is not supported for this model")
-    for layer in model.lora_blocks():
+    for layer in model.blocks():
         for m in layer.modules():
             if isinstance(m, Linear) and m.weight.dtype in (torch.bfloat16, torch.float32):
                 m.to_fp8_1d2d()

@@ -1,0 +1,29 @@
+# all fields and their defaults are in config.py
+log_dir: logs
+run_name: example
+
+model: flux2-klein-base-4B
+fp8: true
+compile: true
+lora_rank: 8
+# all blocks: "double_blocks.*" and "single_blocks.*" for FLUX.2, "layers.*" for the other models
+lora_targets:
+  - "*_attn.*"
+  - "single_blocks.*"
+
+meta_path: data/captions.tsv
+img_dir: data/images
+batch_tokens: 4096
+
+num_steps: 2000
+lr: 1.0e-4
+time_sampler:
+  type: LogitNormal # or Uniform
+  mean: 0.0
+  std: 1.0
+
+eval_prompt_path: data/test_prompts.txt
+eval_interval: 200
+eval_img_size:
+  - 512
+  - 512

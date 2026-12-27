@@ -149,8 +149,8 @@ class MOSSImage(nn.Module):
         self.final_linear_video = Linear(dim, cfg.latent_channels, bias=False)
         self.video_head_modulation = Linear(dim, 2 * dim)
 
-    # blocks to add LoRA to
-    def lora_blocks(self) -> list[nn.Module]:
+    # repeated blocks. FP8, activation checkpointing and torch.compile are applied to these
+    def blocks(self) -> list[nn.Module]:
         return list(self.layers)
 
     def make_rope(self, H: int, W: int, L_txt: int, device: torch.types.Device = None) -> Tensor:

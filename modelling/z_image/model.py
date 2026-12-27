@@ -166,8 +166,8 @@ class ZImage(nn.Module):
         self.all_final_layer = nn.ModuleDict()
         self.all_final_layer["2-1"] = FinalLayer(cfg.dim, patchified_dim)
 
-    # blocks to add LoRA to
-    def lora_blocks(self) -> list[nn.Module]:
+    # repeated blocks. FP8, activation checkpointing and torch.compile are applied to these
+    def blocks(self) -> list[nn.Module]:
         return list(self.layers)
 
     def make_rope(self, H: int, W: int, L_txt: int) -> Tensor:

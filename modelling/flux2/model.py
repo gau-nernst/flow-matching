@@ -226,8 +226,8 @@ class Flux2(nn.Module):
         )
         self.final_layer = LastLayer(cfg.dim, 1, cfg.img_dim, bias=False)
 
-    # blocks to add LoRA to
-    def lora_blocks(self) -> list[nn.Module]:
+    # repeated blocks. FP8, activation checkpointing and torch.compile are applied to these
+    def blocks(self) -> list[nn.Module]:
         return [*self.double_blocks, *self.single_blocks]
 
     # 4D RoPE used in Flux.2

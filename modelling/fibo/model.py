@@ -159,8 +159,8 @@ class Fibo(nn.Module):
         ratio = min(max((txt_len - 256) / (2048 - 256), 0.0), 1.0)
         return math.ceil((256 + ratio * (MAX_NUM_GIST_TOKENS - 256)) / 64) * 64
 
-    # blocks to add LoRA to
-    def lora_blocks(self) -> list[nn.Module]:
+    # repeated blocks. FP8, activation checkpointing and torch.compile are applied to these
+    def blocks(self) -> list[nn.Module]:
         return list(self.layers)
 
     # one sample's [gist, ref, image] rope. axes (plane, h, w). gist token i is on plane 1+i, the image on plane

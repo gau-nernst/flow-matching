@@ -1,4 +1,5 @@
 import dataclasses
+from typing import Literal
 
 import torch
 
@@ -10,6 +11,8 @@ class TimeSampler:
 
 @dataclasses.dataclass
 class Uniform(TimeSampler):
+    type: Literal["Uniform"] = "Uniform"
+
     def __call__(self, n: int, device: torch.device):
         return torch.rand(n, device=device)
 
@@ -18,6 +21,7 @@ class Uniform(TimeSampler):
 class LogitNormal(TimeSampler):
     """Section 3.1 in https://arxiv.org/abs/2403.03206"""
 
+    type: Literal["LogitNormal"] = "LogitNormal"
     mean: float = 0.0
     std: float = 1.0
 

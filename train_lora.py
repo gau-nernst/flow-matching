@@ -1,5 +1,4 @@
 import argparse
-import json
 import logging
 import os
 import shutil
@@ -22,9 +21,9 @@ from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tqdm import tqdm
 
+from config import load_config, save_config
 from modelling import MODELS
-from time_sampler import LogitNormal, Uniform
-from train_utils import EMA, CachedTextEncoder, compute_loss, parse_img_size, random_resize, setup_model
+from train_utils import EMA, CachedTextEncoder, compute_loss, random_resize, setup_model
 
 logger = logging.getLogger(__name__)
 
@@ -117,106 +116,74 @@ def save_images(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="flux2-klein-base-4B")
-    parser.add_argument("--min_size", type=int, default=512)
-    parser.add_argument("--max_size", type=int, default=1024)
-    parser.add_argument("--lora", type=int, default=8)
-    parser.add_argument("--fp8", action="store_true")
-    parser.add_argument("--time_sampler", default="LogitNormal()")
-    parser.add_argument("--compile", action="store_true")
-    parser.add_argument("--mem_budget", type=float, default=0.7)
-    parser.add_argument("--ckpt_ratio", type=float, default=0.5)
-    parser.add_argument("--ema", action="store_true")
-    parser.add_argument("--profile", action="store_true")
-
-    parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--train_ds", type=json.loads, required=True)
-
-    parser.add_argument("--num_steps", type=int, default=100)
-    parser.add_argument("--batch_tokens", type=int, default=4096, help="image tokens per step. 4096 is 1024x1024")
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--weight_decay", type=float, default=0.0)
-    parser.add_argument("--gradient_accumulation", type=int, default=1)
-
-    parser.add_argument("--eval_interval", type=int, default=100)
-    parser.add_argument("--test_img_size", type=parse_img_size, default=(512, 512))
-    parser.add_argument("--test_prompt_path", required=True)
-    # pipeline.generate() kwargs, overriding the model's defaults in the registry e.g. '{"num_steps": 8}'
-    parser.add_argument("--test_sample_kwargs", type=json.loads, default={})
-    parser.add_argument("--log_dir", type=Path, required=True)
-    parser.add_argument("--log_interval", type=int, default=10)
-    parser.add_argument("--run_name", default="Debug")
-    parser.add_argument("--resume")
-    args = parser.parse_args()
+    parser.add_argument("config", type=Path, help="YAML file. see configs/example.yaml")
+    config = load_config(parser.parse_args().config)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # logs every request to HF hub
 
     # neg_prompt is set here, so that the cached one is always the one used in eval
-    sample_kwargs = {"neg_prompt": "", **MODELS[args.model].sample_defaults, **args.test_sample_kwargs}
-    batch_tokens = args.batch_tokens // args.gradient_accumulation
+    sample_kwargs = {"neg_prompt": "", **MODELS[config.model].sample_defaults, **config.eval_sample_kwargs}
+    config.eval_sample_kwargs = sample_kwargs  # so that the saved config has the model's defaults too
+    grad_accum = config.gradient_accumulation
     torch._dynamo.config.cache_size_limit = 1000
     torch._dynamo.config.accumulated_cache_size_limit = 1000
 
-    wandb.init(project="T2I finetune", name=args.run_name, dir="/tmp", mode="disabled" if args.profile else None)
+    wandb.init(project="T2I finetune", name=config.run_name, dir="/tmp", mode="disabled" if config.profile else None)
 
     train_ds = ImageDataset(
-        args.train_ds["meta_path"], args.train_ds["img_dir"], args.min_size, args.max_size, batch_tokens
+        config.meta_path,
+        config.img_dir,
+        config.min_size,
+        config.max_size,
+        config.batch_tokens // grad_accum,
     )
-    train_dloader = iter(DataLoader(train_ds, batch_size=None, num_workers=args.num_workers, pin_memory=True))
+    train_dloader = iter(DataLoader(train_ds, batch_size=None, num_workers=config.num_workers, pin_memory=True))
 
     # encode all prompts first, so that the text encoder and the diffusion model are never on GPU together
-    test_prompts = [line.rstrip() for line in open(args.test_prompt_path, encoding="utf-8")]
-    text_encoder = CachedTextEncoder(args.model, [*train_ds.prompts, *test_prompts, sample_kwargs["neg_prompt"]])
+    test_prompts = [line.rstrip() for line in open(config.eval_prompt_path, encoding="utf-8")]
+    text_encoder = CachedTextEncoder(config.model, [*train_ds.prompts, *test_prompts, sample_kwargs["neg_prompt"]])
     pipeline = setup_model(
-        args.model, args.lora, args.fp8, args.compile, args.mem_budget, args.ckpt_ratio, text_encoder
+        config.model,
+        config.lora_rank,
+        config.lora_targets,
+        config.fp8,
+        config.compile,
+        config.mem_budget,
+        config.ckpt_ratio,
+        text_encoder,
     )
 
     def run_eval(save_dir: Path):
-        save_images(pipeline, test_prompts, save_dir, args.test_img_size, **sample_kwargs)
+        save_images(pipeline, test_prompts, save_dir, config.eval_img_size, **sample_kwargs)
 
     model = pipeline.model
-    ema = EMA(model) if args.ema else None
-    optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
+    ema = EMA(model) if config.ema else None
+    optim = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay, fused=True)
     logger.info(model)
     logger.info(f"No. of trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
     logger.info(f"No. of non-trainable params: {sum(p.numel() for p in model.parameters() if not p.requires_grad):,}")
-    time_sampler = eval(args.time_sampler, dict(Uniform=Uniform, LogitNormal=LogitNormal))
 
-    log_dir = args.log_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{args.run_name}"
+    log_dir = config.log_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{config.run_name}"
     log_dir.mkdir(parents=True, exist_ok=True)
+    save_config(config, log_dir / "config.yaml")
     ckpt_dir = log_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
     img_dir = log_dir / "images"
     img_dir.mkdir(exist_ok=True)
-    shutil.copy(args.test_prompt_path, img_dir / "prompts.txt")  # keep prompts next to the images they produced
-
-    step = 0
-    if args.resume is not None:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)
-
-        if "model" in ckpt:  # training checkpoint
-            ckpt_model = ckpt.get("model_name", args.model)  # older checkpoints don't store model_name
-            assert ckpt_model == args.model, f"Checkpoint is for {ckpt_model}, not {args.model}"
-            logger.info("Load model: %s", model.load_state_dict(ckpt["model"], strict=False))
-            if ema is not None:
-                ema.load_state_dict(ckpt["ema"])
-            optim.load_state_dict(ckpt["optim"])
-            step = ckpt["step"]
-
-        else:  # model only
-            logger.info("Load model: %s", model.load_state_dict(ckpt, strict=False))
+    shutil.copy(config.eval_prompt_path, img_dir / "prompts.txt")  # keep prompts next to the images they produced
 
     # inference before any training
-    if step == 0 and not args.profile:
-        run_eval(img_dir / f"step{step:06d}")
+    if not config.profile:
+        run_eval(img_dir / "step000000")
 
-    pbar = tqdm(initial=step, total=args.num_steps, dynamic_ncols=True)
+    step = 0
+    pbar = tqdm(total=config.num_steps, dynamic_ncols=True)
     torch.cuda.reset_peak_memory_stats()
     model.train()
     time0 = time.perf_counter()
     num_imgs = 0
-    while step < args.num_steps:
-        if args.profile:
+    while step < config.num_steps:
+        if config.profile:
             if step == 5:
                 prof = torch.profiler.profile(with_stack=True)
                 prof.__enter__()
@@ -225,17 +192,17 @@ if __name__ == "__main__":
                 prof.export_chrome_trace("trace.json.gz")
                 break
 
-        for _ in range(args.gradient_accumulation):
+        for _ in range(grad_accum):
             imgs, prompts = next(train_dloader)
 
             num_imgs += len(imgs)
             with torch.no_grad():
                 latents = [pipeline.ae.encode(x.cuda(non_blocking=True)[None])[0] for x in imgs]
                 txt = pipeline.text_encoder(prompts)
-            loss = compute_loss(model, latents, time_sampler, txt)
-            loss.div(args.gradient_accumulation).backward()
+            loss = compute_loss(model, latents, config.time_sampler, txt)
+            loss.div(grad_accum).backward()
 
-        if step % args.log_interval == 0:
+        if step % config.log_interval == 0:
             grad_norm = sum(p.grad.square().sum() for p in model.parameters() if p.grad is not None) ** 0.5
             log_dict = dict(
                 loss=loss.item(),
@@ -250,7 +217,7 @@ if __name__ == "__main__":
         step += 1
         pbar.update()
 
-        if step % args.log_interval == 0:
+        if step % config.log_interval == 0:
             memory_info = psutil.virtual_memory()
             time1 = time.perf_counter()
             log_dict = dict(
@@ -263,13 +230,12 @@ if __name__ == "__main__":
             time0 = time1
             num_imgs = 0
 
-        if step % args.eval_interval == 0:
+        if step % config.eval_interval == 0:
             # only save LoRA weights (the only trainable params)
             ckpt = dict(
                 model={name: p.detach().bfloat16() for name, p in model.named_parameters() if p.requires_grad},
-                optim=optim.state_dict(),
                 step=step,
-                model_name=args.model,
+                model_name=config.model,
             )
             if ema is not None:
                 ckpt["ema"] = ema.state_dict()

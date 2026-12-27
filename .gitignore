@@ -17,3 +17,6 @@ torchinductor/
 uv.lock
 cutedsl_dump/
 data/
+logs/
+configs/*
+!configs/example.yaml
