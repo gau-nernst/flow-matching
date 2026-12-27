@@ -3,7 +3,7 @@ from .model import ZImage, ZImageConfig, load_zimage
 from .pipeline import ZImagePipeline
 
 _HF_FILENAME = "transformer/diffusion_pytorch_model.safetensors.index.json"
-_QWEN3_4B = "Qwen/Qwen3-4B"
+_QWEN3_4B = "Qwen/Qwen3-4B-FP8"
 _TURBO = dict(cfg_scale=1.0, num_steps=8, time_shift=3.0)
 _BASE = dict(cfg_scale=3.0, num_steps=28, time_shift=6.0)
 

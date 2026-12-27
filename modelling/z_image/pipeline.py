@@ -16,42 +16,18 @@ from ..varlen import VarlenMetadata
 from .model import ZImage, load_zimage
 
 
-class ZImagePipeline:
-    def __init__(
-        self,
-        zimage: ZImage | None = None,
-        text_encoder_id: str = "Qwen/Qwen3-4B",
-        sample_defaults: dict | None = None,  # used by generate(). default: z-image-turbo
-    ) -> None:
-        self.model = zimage or load_zimage()
-        self.sample_defaults = sample_defaults or MODELS["z-image-turbo"].sample_defaults
-        self.ae = load_vae("flux1").bfloat16()
-
-        # text stuff
-        self.tokenizer = AutoTokenizer.from_pretrained(text_encoder_id)
-        self.qwen3 = Qwen3ForCausalLM.from_pretrained(text_encoder_id).model
+class ZImageTextEncoder(nn.Module):
+    def __init__(self, model_id: str = "Qwen/Qwen3-4B-FP8") -> None:
+        super().__init__()
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        self.model = Qwen3ForCausalLM.from_pretrained(model_id).model
         # prune unneeded parts
-        self.qwen3.layers = self.qwen3.layers[:-1]
-        self.qwen3.norm = nn.Identity()
-
-    def cpu(self):
-        for m in (self.ae, self.qwen3, self.model):
-            m.cpu()
-        return self
-
-    def cuda(self):
-        for m in (self.ae, self.qwen3, self.model):
-            m.cuda()
-        return self
-
-    @classmethod
-    def load(cls, name: str):
-        spec = MODELS[name]
-        return cls(load_zimage(name), spec.text_encoder_id, sample_defaults=spec.sample_defaults)
+        self.model.layers = self.model.layers[:-1]
+        self.model.norm = nn.Identity()
 
     # one unpadded [L_i, D] per prompt
     @torch.no_grad()
-    def text_encoder(self, prompts: str | list[str]) -> list[Tensor]:
+    def forward(self, prompts: str | list[str]) -> list[Tensor]:
         if isinstance(prompts, str):
             prompts = [prompts]
 
@@ -67,10 +43,42 @@ class ZImagePipeline:
         input_ids = self.tokenizer(formatted_prompts, max_length=512, truncation=True).input_ids
         lens = [len(x) for x in input_ids]
 
-        device = next(self.qwen3.parameters()).device
+        device = next(self.model.parameters()).device
         varlen = VarlenMetadata.from_lens(lens, device) if len(lens) > 1 else None
         input_ids = list_to_tensor_async([x for ids in input_ids for x in ids], device)[None]
-        return list(self.qwen3(input_ids, varlen=varlen)[0].split(lens))
+        return list(self.model(input_ids, varlen=varlen)[0].split(lens))
+
+
+class ZImagePipeline:
+    text_encoder_cls = ZImageTextEncoder
+
+    def __init__(
+        self,
+        zimage: ZImage | None = None,
+        text_encoder: str | Callable = "Qwen/Qwen3-4B-FP8",  # model id, or a stand-in for text_encoder_cls
+        sample_defaults: dict | None = None,  # used by generate(). default: z-image-turbo
+    ) -> None:
+        self.model = zimage or load_zimage()
+        self.sample_defaults = sample_defaults or MODELS["z-image-turbo"].sample_defaults
+        self.ae = load_vae("flux1").bfloat16()
+        if isinstance(text_encoder, str):
+            text_encoder = self.text_encoder_cls(text_encoder)
+        self.text_encoder = text_encoder
+
+    def cpu(self):
+        for m in (self.ae, self.text_encoder, self.model):
+            m.cpu()
+        return self
+
+    def cuda(self):
+        for m in (self.ae, self.text_encoder, self.model):
+            m.cuda()
+        return self
+
+    @classmethod
+    def load(cls, name: str, text_encoder: Callable | None = None):
+        spec = MODELS[name]
+        return cls(load_zimage(name), text_encoder or spec.text_encoder_id, sample_defaults=spec.sample_defaults)
 
     # cfg_scale, num_steps and time_shift default to self.sample_defaults
     @torch.no_grad()

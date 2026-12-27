@@ -2,6 +2,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import time
 from datetime import datetime
 from pathlib import Path
@@ -23,10 +24,9 @@ from tqdm import tqdm
 
 from modelling import MODELS
 from time_sampler import LogitNormal, Uniform
-from train_utils import EMA, compute_loss, parse_img_size, random_resize, setup_model
+from train_utils import EMA, CachedTextEncoder, compute_loss, parse_img_size, random_resize, setup_model
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 class ImageDataset(IterableDataset):
@@ -98,14 +98,13 @@ class ImageDataset(IterableDataset):
 @torch.compiler.set_stance("force_eager")
 def save_images(
     pipeline,
-    prompt_path: str,
+    prompts: list[str],
     save_dir: Path,
     img_size: tuple[int, int],
     batch_size: int = 4,
     **sample_kwargs,
 ):
     pipeline.model.eval()
-    prompts = [line.rstrip() for line in open(prompt_path, encoding="utf-8")]
     save_dir.mkdir(parents=True, exist_ok=True)
 
     for offset in tqdm(range(0, len(prompts), batch_size), "Generating images", dynamic_ncols=True):
@@ -118,7 +117,7 @@ def save_images(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="flux2-klein-4B")
+    parser.add_argument("--model", default="flux2-klein-base-4B")
     parser.add_argument("--min_size", type=int, default=512)
     parser.add_argument("--max_size", type=int, default=1024)
     parser.add_argument("--lora", type=int, default=8)
@@ -132,7 +131,6 @@ if __name__ == "__main__":
 
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--train_ds", type=json.loads, required=True)
-    parser.add_argument("--distill_ds", type=json.loads)
 
     parser.add_argument("--num_steps", type=int, default=100)
     parser.add_argument("--batch_tokens", type=int, default=4096, help="image tokens per step. 4096 is 1024x1024")
@@ -150,27 +148,32 @@ if __name__ == "__main__":
     parser.add_argument("--run_name", default="Debug")
     parser.add_argument("--resume")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # logs every request to HF hub
 
-    sample_kwargs = {**MODELS[args.model].sample_defaults, **args.test_sample_kwargs}
+    # neg_prompt is set here, so that the cached one is always the one used in eval
+    sample_kwargs = {"neg_prompt": "", **MODELS[args.model].sample_defaults, **args.test_sample_kwargs}
     batch_tokens = args.batch_tokens // args.gradient_accumulation
     torch._dynamo.config.cache_size_limit = 1000
     torch._dynamo.config.accumulated_cache_size_limit = 1000
 
     wandb.init(project="T2I finetune", name=args.run_name, dir="/tmp", mode="disabled" if args.profile else None)
 
-    def create_dloader(ds_config: dict, batch_tokens: int):
-        ds = ImageDataset(ds_config["meta_path"], ds_config["img_dir"], args.min_size, args.max_size, batch_tokens)
-        dloader = DataLoader(ds, batch_size=None, num_workers=args.num_workers, pin_memory=True)
-        return iter(dloader)
+    train_ds = ImageDataset(
+        args.train_ds["meta_path"], args.train_ds["img_dir"], args.min_size, args.max_size, batch_tokens
+    )
+    train_dloader = iter(DataLoader(train_ds, batch_size=None, num_workers=args.num_workers, pin_memory=True))
 
-    if args.distill_ds is not None:
-        train_dloader = create_dloader(args.train_ds, batch_tokens // 2)
-        distill_dloader = create_dloader(args.distill_ds, batch_tokens // 2)
-    else:
-        train_dloader = create_dloader(args.train_ds, batch_tokens)
-        distill_dloader = None
+    # encode all prompts first, so that the text encoder and the diffusion model are never on GPU together
+    test_prompts = [line.rstrip() for line in open(args.test_prompt_path, encoding="utf-8")]
+    text_encoder = CachedTextEncoder(args.model, [*train_ds.prompts, *test_prompts, sample_kwargs["neg_prompt"]])
+    pipeline = setup_model(
+        args.model, args.lora, args.fp8, args.compile, args.mem_budget, args.ckpt_ratio, text_encoder
+    )
 
-    pipeline = setup_model(args.model, args.lora, args.fp8, args.compile, args.mem_budget, args.ckpt_ratio)
+    def run_eval(save_dir: Path):
+        save_images(pipeline, test_prompts, save_dir, args.test_img_size, **sample_kwargs)
+
     model = pipeline.model
     ema = EMA(model) if args.ema else None
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True)
@@ -184,6 +187,8 @@ if __name__ == "__main__":
     ckpt_dir = log_dir / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
     img_dir = log_dir / "images"
+    img_dir.mkdir(exist_ok=True)
+    shutil.copy(args.test_prompt_path, img_dir / "prompts.txt")  # keep prompts next to the images they produced
 
     step = 0
     if args.resume is not None:
@@ -203,13 +208,7 @@ if __name__ == "__main__":
 
     # inference before any training
     if step == 0 and not args.profile:
-        save_images(
-            pipeline,
-            args.test_prompt_path,
-            img_dir / f"step{step:06d}",
-            args.test_img_size,
-            **sample_kwargs,
-        )
+        run_eval(img_dir / f"step{step:06d}")
 
     pbar = tqdm(initial=step, total=args.num_steps, dynamic_ncols=True)
     torch.cuda.reset_peak_memory_stats()
@@ -228,11 +227,6 @@ if __name__ == "__main__":
 
         for _ in range(args.gradient_accumulation):
             imgs, prompts = next(train_dloader)
-
-            if distill_dloader is not None:
-                distill_imgs, distill_prompts = next(distill_dloader)
-                imgs = imgs + distill_imgs
-                prompts = prompts + distill_prompts
 
             num_imgs += len(imgs)
             with torch.no_grad():
@@ -281,22 +275,10 @@ if __name__ == "__main__":
                 ckpt["ema"] = ema.state_dict()
             torch.save(ckpt, ckpt_dir / f"step{step:06d}.pth")
 
-            save_images(
-                pipeline,
-                args.test_prompt_path,
-                img_dir / f"step{step:06d}",
-                args.test_img_size,
-                **sample_kwargs,
-            )
+            run_eval(img_dir / f"step{step:06d}")
             if ema is not None:
                 ema.swap_params()
-                save_images(
-                    pipeline,
-                    args.test_prompt_path,
-                    img_dir / f"step{step:06d}_ema",
-                    args.test_img_size,
-                    **sample_kwargs,
-                )
+                run_eval(img_dir / f"step{step:06d}_ema")
                 ema.swap_params()
             model.train()
 

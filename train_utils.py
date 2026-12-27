@@ -1,3 +1,6 @@
+import gc
+import logging
+from collections.abc import Callable
 from functools import partial
 
 import numpy as np
@@ -8,19 +11,26 @@ from PIL import Image
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 from torchvision.transforms import v2
+from tqdm import tqdm
 
-from modelling import load_pipeline
+from modelling import load_pipeline, load_text_encoder
 from modelling.linear import Linear
 from time_sampler import TimeSampler
 
+logger = logging.getLogger(__name__)
+
 
 def setup_model(
-    model_name: str, lora: int, fp8: bool, use_compile: bool, mem_budget: float = 0.7, ckpt_ratio: float = 0.5
+    model_name: str,
+    lora: int,
+    fp8: bool,
+    use_compile: bool,
+    mem_budget: float = 0.7,
+    ckpt_ratio: float = 0.5,
+    text_encoder: Callable | None = None,
 ):
-    pipeline = load_pipeline(model_name).cuda()
+    pipeline = load_pipeline(model_name, text_encoder).cuda()
     model = pipeline.model
-    if not hasattr(model, "lora_blocks"):
-        raise ValueError(f"Training is not supported for {model_name} yet")
     model.train().requires_grad_(False)
     layers = model.lora_blocks()
 
@@ -45,6 +55,43 @@ def setup_model(
     torch._functorch.config.is_non_builtin_to_include = True  # without this, mem budget ignores custom ops' cost
 
     return pipeline
+
+
+class CachedTextEncoder:
+    """Drop-in replacement for pipeline.text_encoder that only knows the given prompts.
+
+    Encodes them once, then frees the real text encoder. The embeddings stay in one pinned CPU buffer, and are uploaded
+    when requested.
+    """
+
+    def __init__(self, model_name: str, prompts: list[str]) -> None:
+        text_encoder = load_text_encoder(model_name).cuda()
+        embeds = {}
+        for prompt in tqdm(dict.fromkeys(prompts), "Caching text embeddings", dynamic_ncols=True):
+            out = text_encoder([prompt])
+            embeds[prompt] = out[0]
+        self.stack = isinstance(out, Tensor)
+
+        sizes = [x.numel() for x in embeds.values()]
+        data = torch.empty(sum(sizes), dtype=out[0].dtype)
+        # pin_memory() rounds the size up to a power of 2, so pin it ourselves. never unpinned
+        torch.cuda.check_error(int(torch.cuda.cudart().cudaHostRegister(data.data_ptr(), data.nbytes, 0)))
+        self.embeds = {k: buf.view_as(x).copy_(x) for (k, x), buf in zip(embeds.items(), data.split(sizes))}
+        logger.info(f"Cached {len(embeds)} text embeddings: {data.nbytes / 2**30:.2f} GiB")
+
+        del text_encoder, embeds, out
+        gc.collect()  # Linear's load_state_dict hook refers back to its module
+        torch.cuda.empty_cache()
+
+    # called by pipeline.cuda(). the cache stays on CPU
+    def cuda(self):
+        return self
+
+    def __call__(self, prompts: str | list[str]) -> Tensor | list[Tensor]:
+        if isinstance(prompts, str):
+            prompts = [prompts]
+        embeds = [self.embeds[prompt].cuda(non_blocking=True) for prompt in prompts]
+        return torch.stack(embeds) if self.stack else embeds
 
 
 def compute_loss(

@@ -3,10 +3,11 @@
 from collections.abc import Callable
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from tqdm import tqdm
 from transformers import AutoTokenizer, PreTrainedTokenizer
 
+from ..linear import Linear
 from ..qwen3_5 import Qwen3_5Model
 from ..registry import MODELS
 from ..solvers import get_solver
@@ -15,23 +16,21 @@ from ..vae import load_vae
 from .model import MOSSImage, load_moss_image
 
 
-class MOSSImageTextEncoder:
+class MOSSImageTextEncoder(nn.Module):
     def __init__(self, model_id: str = "Qwen/Qwen3.5-9B") -> None:
+        super().__init__()
         self.tokenizer: PreTrainedTokenizer = AutoTokenizer.from_pretrained(model_id)
         self.model = Qwen3_5Model.from_pretrained(model_id)
         self.max_length = 4096
 
-    def cpu(self):
-        self.model.cpu()
-        return self
-
-    def cuda(self):
-        self.model.cuda()
-        return self
+        # online block FP8, same recipe as Qwen's FP8 checkpoints, which also leave in_proj_ba in BF16
+        for name, m in self.model.named_modules():
+            if isinstance(m, Linear) and m.weight.dtype == torch.bfloat16 and not name.endswith("in_proj_ba"):
+                m.to_fp8_1d2d()
 
     # encode each prompt separately, without padding
     @torch.no_grad()
-    def __call__(self, texts: str | list[str]) -> list[Tensor]:
+    def forward(self, texts: str | list[str]) -> list[Tensor]:
         if isinstance(texts, str):
             texts = [texts]
 
@@ -47,16 +46,20 @@ class MOSSImageTextEncoder:
 
 
 class MOSSImagePipeline:
+    text_encoder_cls = MOSSImageTextEncoder
+
     def __init__(
         self,
         moss: MOSSImage | None = None,
-        text_encoder_id: str = "Qwen/Qwen3.5-9B",
+        text_encoder: str | Callable = "Qwen/Qwen3.5-9B",  # model id, or a stand-in for text_encoder_cls
         sample_defaults: dict | None = None,  # used by generate(). default: moss-image-sft
     ) -> None:
         self.model = moss or load_moss_image()
         self.sample_defaults = sample_defaults or MODELS["moss-image-sft"].sample_defaults
         self.ae = load_vae("flux2_small").bfloat16()  # reference runs the VAE in FP32
-        self.text_encoder = MOSSImageTextEncoder(text_encoder_id)
+        if isinstance(text_encoder, str):
+            text_encoder = self.text_encoder_cls(text_encoder)
+        self.text_encoder = text_encoder
 
     def cpu(self):
         for m in (self.model, self.ae, self.text_encoder):
@@ -69,9 +72,9 @@ class MOSSImagePipeline:
         return self
 
     @classmethod
-    def load(cls, name: str):
+    def load(cls, name: str, text_encoder: Callable | None = None):
         spec = MODELS[name]
-        return cls(load_moss_image(name), spec.text_encoder_id, sample_defaults=spec.sample_defaults)
+        return cls(load_moss_image(name), text_encoder or spec.text_encoder_id, sample_defaults=spec.sample_defaults)
 
     # cfg_scale, num_steps, shift and uncond_skip_layers default to self.sample_defaults
     @torch.no_grad()

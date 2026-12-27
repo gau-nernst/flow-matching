@@ -64,17 +64,21 @@ class Flux2Qwen3TextEncoder(nn.Module):
 
 
 class Flux2Pipeline:
+    text_encoder_cls = Flux2Qwen3TextEncoder
+
     def __init__(
         self,
         flux: Flux2 | None = None,
-        text_encoder_id: str = "Qwen/Qwen3-4B-FP8",
+        text_encoder: str | Callable = "Qwen/Qwen3-4B-FP8",  # model id, or a stand-in for text_encoder_cls
         offload_flux: bool = False,
         sample_defaults: dict | None = None,  # used by generate(). default: flux2-klein-4B
     ) -> None:
         self.model = flux or load_flux2()
         self.sample_defaults = sample_defaults or MODELS["flux2-klein-4B"].sample_defaults
         self.ae = load_vae("flux2").bfloat16()
-        self.text_encoder = Flux2Qwen3TextEncoder(text_encoder_id)
+        if isinstance(text_encoder, str):
+            text_encoder = self.text_encoder_cls(text_encoder)
+        self.text_encoder = text_encoder
 
         self.flux_offloader = PerLayerOffloadCUDAStream(self.model, enable=offload_flux)
 
@@ -89,9 +93,9 @@ class Flux2Pipeline:
         return self
 
     @classmethod
-    def load(cls, name: str):
+    def load(cls, name: str, text_encoder: Callable | None = None):
         spec = MODELS[name]
-        return cls(load_flux2(name), spec.text_encoder_id, sample_defaults=spec.sample_defaults)
+        return cls(load_flux2(name), text_encoder or spec.text_encoder_id, sample_defaults=spec.sample_defaults)
 
     # cfg_scale and num_steps default to self.sample_defaults
     @torch.no_grad()

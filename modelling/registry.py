@@ -1,4 +1,7 @@
 import dataclasses
+from collections.abc import Callable
+
+from torch import nn
 
 
 @dataclasses.dataclass(frozen=True)
@@ -14,7 +17,12 @@ class ModelSpec:
 MODELS: dict[str, ModelSpec] = {}
 
 
-def load_pipeline(name: str):
-    if name not in MODELS:
-        raise ValueError(f"Unsupported model {name!r}. Available: {list(MODELS)}")
-    return MODELS[name].pipeline_cls.load(name)
+def load_pipeline(name: str, text_encoder: Callable | None = None):
+    """If text_encoder is given, use it instead of loading the model's own."""
+    return MODELS[name].pipeline_cls.load(name, text_encoder)
+
+
+def load_text_encoder(name: str) -> nn.Module:
+    """Load only the text encoder of a pipeline."""
+    spec = MODELS[name]
+    return spec.pipeline_cls.text_encoder_cls(spec.text_encoder_id)

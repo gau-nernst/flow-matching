@@ -265,6 +265,7 @@ def fibo_grey_out(img: Image.Image, mask: Image.Image) -> Image.Image:
     return Image.composite(grey, img.convert("RGB"), binary_mask)
 
 
+# TODO: support training. generate() rewrites its prompts, which CachedTextEncoder does not handle
 class FiboPipeline:
     MAX_NUM_IMAGES = 5
     TEXT_ENCODER_IMAGE_SIZE = 768  # Qwen3-VL sees each image to edit at most this many pixels a side
@@ -275,13 +276,15 @@ class FiboPipeline:
     def __init__(
         self,
         fibo: Fibo | None = None,
-        text_encoder_id: str = "Qwen/Qwen3-VL-4B-Instruct-FP8",
+        text_encoder: str | Callable = "Qwen/Qwen3-VL-4B-Instruct-FP8",  # model id, or a stand-in for FiboTextEncoder
         sample_defaults: dict | None = None,  # used by generate(). default: fibo-2.0-dev
     ) -> None:
         self.model = fibo or load_fibo()
         self.sample_defaults = sample_defaults or MODELS["fibo-2.0-dev"].sample_defaults
         self.ae = load_vae("flux2").bfloat16()  # same weights as Flux.2. reference code runs the VAE in FP32
-        self.text_encoder = FiboTextEncoder(text_encoder_id)
+        if isinstance(text_encoder, str):
+            text_encoder = FiboTextEncoder(text_encoder)
+        self.text_encoder = text_encoder
 
     def cpu(self):
         for m in (self.model, self.ae, self.text_encoder):
@@ -294,9 +297,9 @@ class FiboPipeline:
         return self
 
     @classmethod
-    def load(cls, name: str):
+    def load(cls, name: str, text_encoder: Callable | None = None):
         spec = MODELS[name]
-        return cls(load_fibo(name), spec.text_encoder_id, sample_defaults=spec.sample_defaults)
+        return cls(load_fibo(name), text_encoder or spec.text_encoder_id, sample_defaults=spec.sample_defaults)
 
     # prompt: a structured JSON caption (preferred), or a short description.
     #   with images: the edit instruction, or a JSON object with "edit_instruction" and the caption of the result
