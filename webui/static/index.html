@@ -4,126 +4,115 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Imagegen Web UI</title>
+  <link rel="stylesheet" href="/static/base.css" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="page">
-    <header class="hero">
-      <div>
-        <h1>Imagegen Web UI</h1>
+  <svg hidden>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M11 4l1.8 5.2L18 11l-5.2 1.8L11 18l-1.8-5.2L4 11l5.2-1.8zM19 16v5M16.5 18.5h5" /></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" /></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15H4V6a2 2 0 0 1 2-2h9v1" /></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 20h14" /></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.5-5.800M20 3v4.5h-4.5" /></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m4 18 5.5-5 3.5 3 3-2.5 4.5 4" /></symbol>
+  </svg>
+
+  <header>
+    <h1>Imagegen</h1>
+    <details id="setup">
+      <summary>Model <span id="model_badge" class="badge"></span> LoRA <span id="lora_badge" class="badge"></span><svg><use href="#i-chevron" /></svg></summary>
+      <div class="popover">
+        <section>
+          <h2>Model</h2>
+          <select id="model" aria-label="Model"></select>
+          <select id="variant" aria-label="Variant"></select>
+          <label class="check"><input id="qk_fp8" type="checkbox" /> QK-FP8 attention</label>
+          <button id="load_model" class="tint">Load model</button>
+        </section>
+        <section>
+          <h2>LoRA</h2>
+          <input id="lora_path" type="text" placeholder="Checkpoint path on server (.pth)" aria-label="LoRA path" spellcheck="false" />
+          <div class="line">
+            <label class="check">Scale <input id="lora_scale" type="number" step="0.1" value="1.0" /></label>
+            <label class="check"><input id="lora_ema" type="checkbox" /> Use EMA</label>
+          </div>
+          <div class="line"><button id="load_lora" class="tint">Load LoRA</button><button id="unload_lora">Remove</button></div>
+          <div id="lora_detail" class="hint"></div>
+        </section>
       </div>
-        <div class="hero-card">
-          <div>
-            <span class="label">Model</span>
-            <select id="model"></select>
-            <button id="load_model" class="ghost">Load model</button>
-            <label class="checkbox-row" for="qk_fp8">
-              <input id="qk_fp8" type="checkbox" />
-              <span>QK-FP8 attention</span>
-            </label>
-            <div id="model_status" class="hint"></div>
-            <div id="vram_status" class="hint"></div>
-          </div>
-        </div>
-    </header>
-    <div id="status" class="status" role="status" aria-live="polite"></div>
+    </details>
+    <span id="vram" class="hint"></span>
+  </header>
 
-    <main class="grid">
-      <section class="panel panel--prompt">
-        <div class="panel-header">
-          <h2>Prompt</h2>
-          <button id="generate" class="primary">Generate</button>
-        </div>
-        <label class="label">Prompt</label>
-        <textarea id="prompt" rows="4" placeholder="Describe the image..."></textarea>
-        <label class="label">Negative prompt</label>
-        <textarea id="neg_prompt" rows="2" placeholder="What should be avoided?"></textarea>
-
-        <div class="row">
-          <div>
-            <label class="label">Width</label>
-            <input id="width" type="number" value="512" min="128" step="16" />
+  <main>
+    <div class="controls">
+      <div class="scroll">
+        <section>
+          <div class="line">
+            <h2><label for="prompt">Prompt</label></h2>
+            <button id="restore" class="ghost" hidden>Restore original</button>
+            <button id="upsample" class="tint"><svg><use href="#i-sparkle" /></svg><span>Upsample prompt</span></button>
           </div>
-          <div>
-            <label class="label">Height</label>
-            <input id="height" type="number" value="512" min="128" step="16" />
+          <textarea id="prompt" rows="9" placeholder="Describe the image…"></textarea>
+          <details id="upsampler">
+            <summary><span id="upsampler_summary"></span><svg><use href="#i-chevron" /></svg></summary>
+            <label class="field">Server URL <input id="upsampler_url" type="text" placeholder="https://openrouter.ai/api/v1" spellcheck="false" /></label>
+            <label class="field">API key <input id="upsampler_key" type="password" placeholder="Not needed for a local server" autocomplete="off" /></label>
+            <label class="field">Model <input id="upsampler_model" type="text" placeholder="First one the server lists" spellcheck="false" /></label>
+            <label class="field">Instructions <textarea id="upsampler_instructions" rows="6" placeholder="How the LLM should rewrite your prompt. Input images are sent along with it"></textarea></label>
+          </details>
+          <label class="field">Negative prompt <textarea id="neg_prompt" rows="2"></textarea></label>
+        </section>
+        <section class="settings">
+          <label class="field">Width <input id="width" type="number" value="512" min="128" step="16" /></label>
+          <label class="field">Height <input id="height" type="number" value="512" min="128" step="16" /></label>
+          <label class="field">Steps <input id="num_steps" type="number" value="4" min="1" max="100" /></label>
+          <label class="field">CFG <input id="cfg_scale" type="number" value="1.0" step="0.1" /></label>
+          <label class="field wide">Seed <input id="seed" type="number" placeholder="Random" /></label>
+        </section>
+        <section>
+          <h2>Input images</h2>
+          <div id="inputs" class="grid"></div>
+        </section>
+        <section>
+          <div class="line">
+            <h2>Shelf</h2>
+            <button id="import_server" class="ghost" title="Refresh from server" aria-label="Refresh from server"><svg><use href="#i-refresh" /></svg></button>
+            <button id="import">Import</button>
+            <input id="file_input" type="file" accept="image/*" multiple hidden />
           </div>
-          <div>
-            <label class="label">Seed</label>
-            <input id="seed" type="number" placeholder="Random" />
-          </div>
-          <div>
-            <label class="label">Steps</label>
-            <input id="num_steps" type="number" min="1" max="100" value="4" />
-          </div>
-          <div>
-            <label class="label">CFG</label>
-            <input id="cfg_scale" type="number" step="0.1" value="1.0" />
-          </div>
-        </div>
-
-      </section>
-
-      <section class="panel panel--inputs">
-        <div class="panel-header">
-          <h2>Input Images</h2>
-          <span class="hint">Add images as input from the shelf below</span>
-        </div>
-        <div id="input_stack" class="stack"></div>
-      </section>
-
-      <section class="panel panel--output">
-        <div class="panel-header">
-          <h2>Output</h2>
-          <div class="panel-actions">
-            <button id="copy_output" class="ghost">Copy</button>
-            <button id="save_output" class="ghost" disabled>Save to shelf</button>
-          </div>
-        </div>
-        <div class="output-card">
-          <img id="output_image" alt="Generated" />
-          <div id="progress_wrap" class="progress-wrap hidden" aria-live="polite">
-            <div class="progress-track">
-              <div id="progress_fill" class="progress-fill"></div>
-            </div>
-            <div id="progress_text" class="progress-text"></div>
-          </div>
-          <div id="output_meta" class="meta"></div>
-        </div>
-      </section>
-    </main>
-
-    <section class="panel panel--shelf">
-      <div class="panel-header">
-        <h2>Image Shelf</h2>
-        <div class="panel-actions">
-          <span class="hint">Import images and reuse across generations</span>
-          <button id="import_server" class="ghost">Import from server</button>
-        </div>
+          <div class="line"><input id="image_url" type="text" placeholder="Image URL, or paste an image anywhere" aria-label="Image URL" /><button id="load_url">Load</button></div>
+          <div id="shelf" class="grid"></div>
+        </section>
       </div>
-      <div class="import-row">
-        <button id="import_btn" class="ghost">Import image</button>
-        <input id="file_input" type="file" accept="image/*" multiple hidden />
+      <button id="generate" class="primary">Generate</button>
+    </div>
+
+    <div class="stage">
+      <div class="frame">
+        <img id="output" alt="Generated image" hidden />
+        <div id="message"><svg><use href="#i-image" /></svg>Your image will appear here</div>
+        <div id="progress" hidden><progress max="1" value="0"></progress><span></span></div>
       </div>
-      <div class="url-row">
-        <input id="image_url" type="text" placeholder="Paste image URL..." />
-        <button id="load_url">Load URL</button>
+      <div id="result_bar" class="line" hidden>
+        <div class="info"><div id="result_prompt"></div><div id="result_meta" class="hint"></div></div>
+        <button id="use_settings">Use settings</button>
+        <button id="copy_output"><svg><use href="#i-copy" /></svg>Copy</button>
+        <button id="save_output"><svg><use href="#i-plus" /></svg>Save to shelf</button>
       </div>
-      <div class="shelf" id="image_shelf"></div>
-    </section>
+      <div id="results"></div>
+    </div>
+  </main>
+
+  <div id="preview" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <button data-step="-1" aria-label="Previous image">←</button>
+    <figure><img alt="" /><figcaption></figcaption></figure>
+    <button data-step="1" aria-label="Next image">→</button>
   </div>
-
-  <div id="image_preview" class="preview hidden" role="dialog" aria-modal="true">
-    <button id="preview_prev" class="preview-nav preview-nav--left" type="button" aria-label="Previous image">
-      &#8592;
-    </button>
-    <img id="preview_image" alt="Preview" />
-    <div id="preview_label" class="preview-label"></div>
-    <button id="preview_next" class="preview-nav preview-nav--right" type="button" aria-label="Next image">
-      &#8594;
-    </button>
-  </div>
-
+  <div id="status" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

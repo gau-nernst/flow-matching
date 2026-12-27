@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dataset Viewer</title>
+<link rel="stylesheet" href="/static/base.css" />
+<style>
+/* header: where the data comes from */
+header { gap: 12px; }
+header h1 { margin-right: 12px; white-space: nowrap; }
+label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+#data { width: 140px; }
+#tokenizer { width: 180px; }
+header label:nth-of-type(2) { flex: 1; }
+#save.dirty { background: var(--accent); color: var(--on-accent); }
+#note { color: var(--error); }
+#note:empty { display: none; }
+#browse, #close { display: none; }
+
+.main { display: grid; grid-template-columns: 248px minmax(0, 1fr) minmax(340px, 36%); grid-template-rows: minmax(0, 1fr); }
+
+/* sidebar: folder filter + file list grouped by folder */
+aside { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); background: var(--panel); border-right: 1px solid var(--line); }
+.filter { display: grid; gap: 8px; padding: 12px; }
+.count { display: flex; justify-content: space-between; align-items: center; padding-left: 4px; color: var(--muted); font-size: 12px; }
+.count button { height: 24px; font-size: 12px; }
+#list { overflow: auto; padding: 0 8px 12px; scrollbar-width: thin; }
+#list div:not(.kids) { padding: 4px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#list div:not(.kids):hover { background: var(--field); }
+#list .dir { user-select: none; font-weight: 600; }
+#list .dir::before { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 9px 3px 2px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0;
+                     transform: rotate(45deg); transition: transform .15s; }
+#list .dir.closed::before { transform: rotate(-45deg); }
+#list .dir.closed + .kids { display: none; }
+#list .dir .n { margin-left: 8px; color: var(--muted); font-weight: 400; font-size: 12px; }
+#list div.row { display: flex; align-items: center; gap: 10px; padding-left: 24px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#list .row:hover { color: var(--ink); }
+#list .row.cur { background: var(--tint); color: var(--accent); font-weight: 500; }
+#list .row.missing { color: var(--warn); }
+#list .row img { flex: none; width: 40px; height: 40px; object-fit: cover; border-radius: 6px; background: var(--field); }
+#list .row span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+#list .row::after { content: attr(data-mark); color: var(--warn); font-size: 12px; }
+
+/* stage: image + navigation */
+.stage { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+.nav { display: flex; align-items: center; gap: 4px; padding: 12px 16px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.nav .pos { min-width: 76px; text-align: center; }
+.nav .path { margin-left: 12px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav .dims { margin-left: auto; padding-left: 12px; white-space: nowrap; }
+.frame { position: relative; overflow: hidden; }
+.frame img { position: absolute; inset: 0 16px 16px; width: calc(100% - 32px); height: calc(100% - 16px); object-fit: contain; }
+
+/* captions: the thing being judged, so made easy to read */
+.side { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); background: var(--panel); border-left: 1px solid var(--line); }
+.captions { overflow: auto; padding: 16px 24px; scrollbar-width: thin; }
+.cap + .cap { margin-top: 24px; padding-top: 24px; border-top: 1px solid var(--line); }
+.cap h3 { display: flex; justify-content: space-between; gap: 8px; margin: 0 0 8px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.cap h3 span { color: var(--muted); font-weight: 400; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cap p { margin: 0; font-size: 15px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cap.none p { color: var(--muted); font-size: 13px; }
+/* reads as plain text until hovered or focused */
+.cap textarea { width: calc(100% + 20px); margin: 0 -10px; padding: 4px 9px; font-size: 15px; line-height: 1.65; background: none; resize: none; overflow: hidden; }
+.cap textarea:hover:not(:focus) { background: var(--field); }
+.acts { display: flex; gap: 8px; margin-top: 12px; }
+.replace { background: var(--accent); color: var(--on-accent); }
+.next p:empty::before { content: "Waiting for the model…"; color: var(--muted); }
+.next { margin-top: 16px; padding: 16px; background: var(--tint); border-radius: 12px; animation: rise .2s ease-out; }
+.next:empty { display: none; }
+.next.err { padding: 0; background: none; color: var(--error); overflow-wrap: anywhere; }
+/* a new caption sits beside the current one, in a wider panel */
+@media (min-width: 1100px) {
+  .main:has(.replace) { grid-template-columns: 248px minmax(0, 1fr) 58%; }
+  .cap:has(.replace) { display: grid; grid-template: repeat(3, auto) / repeat(2, minmax(0, 1fr)); column-gap: 28px; }
+  .cap:has(.replace) > * { grid-column: 1; }
+  .cap .next:has(.replace) { grid-area: 1 / 2 / span 3; display: grid; grid-template-rows: subgrid; margin: -12px 0; padding: 12px 16px; }
+  .next:has(.replace) p { padding: 5px 0; } /* the rows are shared, so names, texts and buttons line up */
+}
+.regen { padding: 12px 24px; border-top: 1px solid var(--line); }
+.regen textarea { height: 20vh; margin: 12px 0 8px; }
+
+.msg { display: grid; place-content: center; justify-items: center; gap: 12px; height: 100%; padding: 24px; color: var(--muted); text-align: center; }
+.msg svg { width: 40px; height: 40px; stroke-width: 1; opacity: .7; }
+.msg.warn { color: var(--warn); }
+
+/* small screens: image, captions and prompt in one scrolling page, and the file list opens over it */
+@media (max-width: 900px), (max-height: 500px) {
+  header h1 { flex: 1; }
+  header label { order: 1; flex: 1 0 100% !important; display: grid; grid-template-columns: 64px minmax(0, 1fr); }
+  #data, #tokenizer { width: 100%; }
+  .main, .stage { display: contents; }
+  .nav { position: sticky; top: 0; z-index: 2; flex-wrap: wrap; padding: 8px; background: var(--bg); }
+  .nav .path { order: 1; flex-basis: 100%; margin: 0 8px; }
+  .frame { height: max(50svh, 240px); }
+  .side { display: block; border: 0; }
+  .captions, .regen { padding: 16px; }
+  .cap textarea { font-size: 16px; }
+  #browse, #close { display: inline-flex; }
+  .count { font-size: 13px; }
+  .count button { height: 40px; font-size: 13px; }
+  .count span { flex: 1; }
+  aside { position: fixed; inset: 0; z-index: 3; visibility: hidden; }
+  aside.open { visibility: visible; }
+  #list { overscroll-behavior: contain; }
+  /* within reach wherever the page is scrolled to */
+  #save.dirty, #note { position: fixed; z-index: 2; right: 16px; bottom: 16px; box-shadow: var(--shadow); }
+  #note { left: 16px; bottom: 72px; padding: 12px 16px; background: var(--panel); border-radius: 10px; overflow-wrap: anywhere; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Dataset viewer</h1>
+  <label>Data <input id="data" type="text" value="data" /></label>
+  <label>Captions <input id="captions" type="text" title="caption TSVs, comma-separated, relative to the repo root" /></label>
+  <label>Tokenizer <input id="tokenizer" type="text" value="Qwen/Qwen3-4B" title="Hugging Face id or local folder, for token counts. Empty: no counts" spellcheck="false" /></label>
+  <button id="load" class="tint">Load</button>
+  <button id="save" title="Ctrl+S" disabled>Save</button>
+  <span id="note" role="status"></span>
+</header>
+<div class="main" id="main"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const st = { sources: {}, items: [], shown: [], cur: 0, imgDir: "", closed: new Set(), prompt: "", server: "http://localhost:8000/v1",
+  tokenizer: $("tokenizer").value, tokens: new Map() }; // tokens: text -> count
+
+function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function split(file) { const i = file.lastIndexOf("/"); return i < 0 ? ["", file] : [file.slice(0, i), file.slice(i + 1)]; }
+
+const fileUrl = (it) => `/file?path=${encodeURIComponent(`${st.imgDir}/${it.file}`)}`;
+
+function message(text, warn = false) {
+  $("main").style.display = "block";
+  $("main").innerHTML = `<div class="msg${warn ? " warn" : ""}"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M7 9h10M7 12.5h10M7 16h6" /></svg>${esc(text)}</div>`;
+}
+
+// built once per load; the list and stage are then updated in place
+function layout() {
+  const folders = [...new Set(st.items.map((it) => split(it.file)[0]))];
+  const tops = [...new Set(folders.map((f) => f.split("/")[0]))];
+  const opts = [...new Set([...tops, ...folders])].filter(Boolean).sort();
+  $("main").style.display = "";
+  $("main").innerHTML = `
+    <aside>
+      <div class="filter">
+        <select id="folder"><option value="">All folders</option>${opts.map((f) => `<option>${esc(f)}</option>`).join("")}</select>
+        <div class="count"><span id="count"></span><button id="fold" class="ghost">Collapse all</button><button id="close">Close</button></div>
+      </div>
+      <div id="list"></div>
+    </aside>
+    <section class="stage">
+      <div class="nav">
+        <button id="prev" class="ghost" title="Previous (← / ↑)"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6" /></svg></button>
+        <span class="pos" id="pos"></span>
+        <button id="next" class="ghost" title="Next (→ / ↓)"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></svg></button>
+        <span class="path" id="path"></span>
+        <span class="dims" id="dims"></span>
+        <button id="browse">Browse</button>
+      </div>
+      <div class="frame" id="frame"></div>
+    </section>
+    <div class="side">
+      <section class="captions" id="caps"></section>
+      <details class="regen" open>
+        <summary>Prompt for Regenerate <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg></summary>
+        <textarea id="prompt" placeholder="Paste a caption prompt. {author} becomes the first folder under Data, as in caption.py.">${esc(st.prompt)}</textarea>
+        <label>Server <input id="server" type="text" value="${esc(st.server)}" /></label>
+      </details>
+    </div>`;
+  $("prompt").addEventListener("input", (e) => { st.prompt = e.target.value; });
+  $("server").addEventListener("input", (e) => { st.server = e.target.value; });
+  $("folder").addEventListener("change", filter);
+  $("fold").addEventListener("click", () => {
+    const open = $("fold").textContent === "Expand all";
+    $("list").querySelectorAll(".dir").forEach((el) => toggle(el, open));
+    $("fold").textContent = open ? "Collapse all" : "Expand all";
+  });
+  const browse = (open) => $("main").querySelector("aside").classList.toggle("open", open); // small screens only
+  $("browse").addEventListener("click", () => browse(true));
+  $("close").addEventListener("click", () => browse(false));
+  $("prev").addEventListener("click", () => move(-1));
+  $("next").addEventListener("click", () => move(1));
+  $("list").addEventListener("click", (e) => {
+    const dir = e.target.closest(".dir");
+    if (dir) return toggle(dir, dir.classList.contains("closed"));
+    const row = e.target.closest("[data-i]");
+    if (!row) return;
+    select(Number(row.dataset.i));
+    browse(false);
+  });
+  filter();
+}
+
+function filter() {
+  const folder = $("folder").value;
+  const curFile = st.shown[st.cur]?.file;
+  st.shown = st.items.filter((it) => !folder || it.file.startsWith(folder + "/"));
+  $("count").textContent = `${st.shown.length} of ${st.items.length} images`;
+
+  // one collapsible group per folder; sort by (folder, name) so arrow-key order matches the list
+  const dirOf = (f) => f.slice(0, Math.max(0, f.lastIndexOf("/")));
+  st.shown.sort((a, b) => dirOf(a.file).localeCompare(dirOf(b.file)) || a.file.localeCompare(b.file));
+  const groups = new Map();
+  st.shown.forEach((it, i) => {
+    const dir = dirOf(it.file);
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(i);
+  });
+  $("list").innerHTML = [...groups].map(([dir, idx]) =>
+    `<div class="dir${st.closed.has(dir) ? " closed" : ""}" data-dir="${esc(dir)}" title="${esc(dir)}">` +
+    `${esc(dir || "/")}<span class="n">${idx.length}</span></div><div class="kids">` +
+    idx.map((i) => {
+      const it = st.shown[i];
+      return `<div class="row${it.exists ? "" : " missing"}" data-i="${i}" data-mark="${mark(it)}" title="${esc(it.file)}">` +
+        (it.exists ? `<img src="${fileUrl(it)}&thumb=1" alt="" loading="lazy" />` : "") + `<span>${esc(split(it.file)[1])}</span></div>`;
+    }).join("") + `</div>`).join("");
+  const keep = st.shown.findIndex((it) => it.file === curFile);
+  select(keep >= 0 ? keep : 0);
+}
+
+function toggle(el, open) {
+  el.classList.toggle("closed", !open);
+  if (open) st.closed.delete(el.dataset.dir); else st.closed.add(el.dataset.dir);
+}
+
+function select(i) {
+  st.cur = i;
+  $("list").querySelector(".cur")?.classList.remove("cur");
+  const row = $("list").querySelector(`[data-i="${i}"]`);
+  row?.classList.add("cur");
+  // jumping into a collapsed folder opens it
+  const head = row?.parentElement.previousElementSibling;
+  if (head?.classList.contains("closed")) toggle(head, true);
+  row?.scrollIntoView({ block: "nearest" });
+
+  const it = st.shown[i];
+  $("prev").disabled = !it || i === 0;
+  $("next").disabled = !it || i === st.shown.length - 1;
+  $("pos").textContent = it ? `${i + 1} / ${st.shown.length}` : "0 / 0";
+  $("path").textContent = it?.file ?? "";
+  $("path").title = it?.file ?? "";
+  $("dims").textContent = "";
+  if (!it) {
+    $("frame").innerHTML = `<div class="msg">No images in this folder.</div>`;
+    $("caps").innerHTML = "";
+    return;
+  }
+  $("frame").innerHTML = it.exists
+    ? `<img src="${fileUrl(it)}" alt="" />`
+    : `<div class="msg warn">Image not found under ${esc(st.imgDir)}</div>`;
+  const img = $("frame").querySelector("img");
+  img?.addEventListener("load", () => { if (img.isConnected) $("dims").textContent = `${img.naturalWidth} × ${img.naturalHeight}`; });
+  $("caps").innerHTML = "";
+  $("caps").scrollTop = 0;
+  for (const src of Object.keys(st.sources)) {
+    const caps = it.captions[src] || [];
+    if (!caps.length) $("caps").insertAdjacentHTML("beforeend", `<div class="cap none"><h3>${esc(src)}</h3><p>No caption</p></div>`);
+    caps.forEach((c, k) => showCaption(it, c, caps.length > 1 ? `${src} · ${k + 1}/${caps.length}` : src));
+  }
+  scrollTo(0, Math.min(scrollY, document.querySelector("header").offsetHeight)); // small screens: back up to the image
+}
+
+// a caption is {row, text, saved, busy, next, err}: next is a regenerated caption, still being written while busy, then waiting for Replace or Discard
+const clean = (text) => text.trim().replace(/\s+/g, " ");  // one line per caption, like caption.py
+const dirty = (c) => c.text !== c.saved && clean(c.text) !== c.saved;
+const words = (text) => `${text.split(/\s+/).filter(Boolean).length} words`;
+const size = (text) => words(text) + (st.tokenizer ? ` · ${st.tokens.get(text) ?? "…"} tokens` : "");
+const captionsOf = (it) => Object.values(it.captions).flat();
+
+function mark(it) {
+  const caps = captionsOf(it);
+  return caps.some((c) => c.busy) ? "…" : caps.some((c) => c.next) ? "new" : caps.some(dirty) ? "●" : "";
+}
+
+function fit(box) {
+  const top = $("caps").scrollTop, pageTop = scrollY; // shrinking the box to measure it can move the scroll position
+  box.style.height = "0";
+  box.style.height = `${box.scrollHeight + 2}px`;
+  $("caps").scrollTop = top;
+  if (scrollY !== pageTop) scrollTo(0, pageTop);
+}
+const fitAll = () => document.querySelectorAll(".cap textarea").forEach(fit);
+
+function showCaption(it, c, name) {
+  const el = document.createElement("div");
+  el.className = "cap";
+  el.innerHTML = `<h3>${esc(name)}<span></span></h3><textarea spellcheck="false" aria-label="${esc(name)}"></textarea>
+    <div class="acts"><button class="regenerate">Regenerate</button><button class="revert ghost">Revert</button></div><div class="next"></div>`;
+  $("caps").append(el);
+  c.el = el;
+  const box = el.querySelector("textarea");
+  const set = (text) => { c.text = box.value = text; fit(box); refresh(it, c); };
+  box.addEventListener("input", () => { c.text = box.value; fit(box); refresh(it, c); });
+  el.addEventListener("click", (e) => {
+    const name = e.target.closest("button")?.classList[0];
+    if (name === "regenerate") regenerate(it, c);
+    if (name === "revert") set(c.saved);
+    if (name === "replace") { const text = c.next; c.next = ""; set(text); }
+    if (name === "discard") { c.run.abort(); c.busy = false; c.next = ""; refresh(it, c); }
+  });
+  set(c.text);
+}
+
+// counts the texts on screen, once typing pauses. a tokenizer that fails is not retried until the field changes
+function countTokens() {
+  clearTimeout(countTokens.timer);
+  countTokens.timer = setTimeout(async () => {
+    const { tokenizer, tokens } = st;
+    const shown = st.shown[st.cur] ? captionsOf(st.shown[st.cur]) : [];
+    const texts = shown.flatMap((c) => (c.busy ? [c.text] : [c.text, c.next])).filter((text) => text !== undefined && !tokens.has(text));
+    if (!tokenizer || !texts.length) return;
+    try {
+      const counts = await (await post("/api/ds/tokens", { tokenizer, texts })).json();
+      texts.forEach((text, i) => tokens.set(text, counts[i]));
+    } catch (e) {
+      if (tokens !== st.tokens) return;
+      st.tokenizer = "";
+      $("note").textContent = e.message;
+    }
+    showSizes();
+  }, 200);
+}
+
+function showSizes() {
+  for (const c of st.shown[st.cur] ? captionsOf(st.shown[st.cur]) : []) {
+    c.el.querySelector("h3 span").textContent = size(c.text);
+    if (c.next && !c.busy) c.el.querySelector(".next span").textContent = size(c.next);
+  }
+}
+
+// updates everything around the text box, never the box itself, so typing is not interrupted
+function refresh(it, c) {
+  const i = st.shown.indexOf(it);
+  if (i >= 0) $("list").querySelector(`[data-i="${i}"]`).dataset.mark = mark(it);
+  const n = st.items.flatMap(captionsOf).filter(dirty).length;
+  $("save").textContent = n ? `Save (${n})` : "Save";
+  $("save").disabled = !n;
+  $("save").classList.toggle("dirty", n > 0);
+  if (!c.el?.isConnected) return;
+  c.el.querySelector("h3 span").textContent = size(c.text);
+  countTokens();
+  c.el.querySelector(".revert").hidden = !dirty(c);
+  const btn = c.el.querySelector(".regenerate");
+  btn.disabled = c.busy || !it.exists;
+  btn.textContent = c.busy ? "Regenerating…" : "Regenerate";
+  const next = c.el.querySelector(".next");
+  next.classList.toggle("err", !!c.err);
+  next.innerHTML = c.err ? esc(c.err) : c.busy || c.next
+    ? `<h3>New caption<span>${c.busy ? words(c.next) : size(c.next)}</span></h3><p>${esc(c.next)}</p>
+       <div class="acts"><button class="replace"${c.busy ? " disabled" : ""}>Replace</button><button class="discard ghost">Discard</button></div>` : "";
+  fitAll(); // a new caption changes the panel's width
+}
+
+async function post(url, body, signal) {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+  if (res.ok) return res;
+  const { detail } = await res.json().catch(() => ({ detail: `Server error ${res.status}` }));
+  throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+}
+
+// runs in the background: other images can be viewed and edited meanwhile
+async function regenerate(it, c) {
+  c.err = st.prompt.trim() ? "" : "Enter a prompt below first.";
+  if (c.err) return refresh(it, c);
+  const run = c.run = new AbortController(); // Discard aborts it
+  c.busy = true;
+  c.next = "";
+  refresh(it, c);
+  try {
+    const body = { data: st.imgDir, file: it.file, prompt: st.prompt.trim(), server: st.server.trim() };
+    const res = await post("/api/ds/caption", body, run.signal);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (let chunk; !(chunk = await reader.read()).done;) {
+      const lines = (buffer + chunk.value).split("\n");
+      buffer = lines.pop();
+      for (const msg of lines.map((line) => JSON.parse(line))) {
+        if (msg.error) throw new Error(msg.error);
+        c.next += msg.text;
+      }
+      // only the text: redrawing the buttons on every piece could swallow a click
+      const card = c.el.isConnected && c.el.querySelector(".next");
+      if (card) {
+        card.querySelector("p").textContent = c.next;
+        card.querySelector("span").textContent = words(c.next);
+      }
+    }
+    c.next = clean(c.next);
+    if (!c.next) c.err = "The model returned an empty caption.";
+  } catch (e) {
+    if (run.signal.aborted) return;
+    c.next = "";
+    c.err = e.message;
+  }
+  c.busy = false;
+  refresh(it, c);
+}
+
+async function save() {
+  if (st.saving) return;
+  st.saving = true;
+  $("note").textContent = "";
+  const errors = [];
+  for (const src of Object.keys(st.sources)) {
+    const edited = st.items.flatMap((it) => (it.captions[src] || []).filter(dirty).map((c) => ({ it, c, text: clean(c.text) })));
+    if (!edited.length) continue;
+    if (edited.some((e) => !e.text)) { errors.push(`${src} has an empty caption, so nothing was saved to it`); continue; }
+    try {
+      const edits = Object.fromEntries(edited.map((e) => [e.c.row, e.text]));
+      const res = await post("/api/ds/save", { captions: src, version: st.sources[src], edits });
+      st.sources[src] = (await res.json()).version;
+      edited.forEach((e) => { e.c.saved = e.text; refresh(e.it, e.c); });
+    } catch (e) { errors.push(e.message); }
+  }
+  $("note").textContent = errors.join("; ");
+  st.saving = false;
+}
+
+// steps over images inside collapsed folders
+function move(d) {
+  for (let i = st.cur + d; i >= 0 && i < st.shown.length; i += d) {
+    if ($("list").querySelector(`[data-i="${i}"]`)?.offsetParent) return select(i);
+  }
+}
+
+// paths are relative to the repo root
+async function load() {
+  if (st.saving) return;
+  if (st.items.flatMap(captionsOf).some(dirty) && !confirm("Discard unsaved caption edits?")) return;
+  const data = $("data").value.trim() || "data";
+  const captions = $("captions").value.split(",").map((x) => x.trim()).filter(Boolean);
+  if (!captions.length) return message("Enter one or more caption TSVs above (comma-separated), then press Load.");
+  const qs = new URLSearchParams({ data });
+  captions.forEach((c) => qs.append("captions", c));
+  st.items = [];
+  $("save").disabled = true;
+  $("save").textContent = "Save";
+  $("save").classList.remove("dirty");
+  $("note").textContent = "";
+  message("Loading…");
+  const res = await fetch(`/api/ds/dataset?${qs}`);
+  const out = await res.json();
+  if (!res.ok) return message(typeof out.detail === "string" ? out.detail : JSON.stringify(out.detail), true);
+  Object.assign(st, { sources: out.sources, items: out.items, imgDir: out.img_dir, shown: [], cur: 0, closed: new Set() });
+  st.items.flatMap(captionsOf).forEach((c) => { c.saved = c.text; });
+  if (!st.items.length) return message(`No images or captions found under ${out.img_dir}.`);
+  layout();
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); return save(); }
+  if (e.key === "Escape") return document.activeElement?.blur();
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) {
+    if (e.key === "Enter" && ["data", "captions"].includes(document.activeElement.id)) load();
+    return;
+  }
+  const d = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+  if (d) { e.preventDefault(); move(d); }
+});
+$("tokenizer").addEventListener("change", (e) => {
+  Object.assign(st, { tokenizer: e.target.value.trim(), tokens: new Map() });
+  $("note").textContent = "";
+  showSizes();
+  countTokens();
+});
+$("load").addEventListener("click", load);
+$("save").addEventListener("click", save);
+let width = innerWidth;
+window.addEventListener("resize", () => { if (innerWidth !== width) { width = innerWidth; fitAll(); } }); // phones also resize when the address bar hides
+window.addEventListener("beforeunload", (e) => { if (st.items.flatMap(captionsOf).some(dirty)) e.preventDefault(); });
+load();
+</script>
+</body>
+</html>

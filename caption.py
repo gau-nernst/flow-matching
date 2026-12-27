@@ -32,7 +32,7 @@ def caption(path: Path, args, prompt: str) -> str:
                 ],
             ),
         ],
-        reasoning_effort="medium",
+        reasoning_effort=args.effort,
     )
     text = post(f"{args.base_url}/chat/completions", payload)["choices"][0]["message"]["content"]
     return " ".join(text.split())  # TSV-safe: collapse newlines/tabs
@@ -45,6 +45,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default="captions.tsv")
     parser.add_argument("--base_url", default="http://localhost:8000/v1")
     parser.add_argument("--model")
+    parser.add_argument("--effort", default="medium", help="reasoning effort")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 

@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Validation Viewer</title>
+<link rel="stylesheet" href="/static/base.css" />
+<style>
+:root { --thumb: 192px; }
+body { grid-template-rows: auto auto minmax(0, 1fr); }
+header { flex-wrap: wrap; gap: 8px 16px; height: auto; min-height: 48px; padding: 8px 16px; }
+header h1 { margin-right: 8px; }
+label { display: flex; align-items: center; gap: 8px; color: var(--muted); white-space: nowrap; }
+header label > * { width: auto; }
+#logs, #prompts { width: 140px; }
+#run { max-width: 300px; }
+#filter { width: 200px; }
+#size { width: 110px; padding: 0; background: none; border: 0; accent-color: var(--accent); }
+#refresh { margin-left: auto; }
+
+/* one chip per training step, and where the prompts came from */
+.bar { display: flex; align-items: center; gap: 16px; padding: 12px 16px; }
+.steps { flex: 1; display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { height: 26px; border-radius: 13px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; background: var(--panel); }
+.chip.on { background: var(--tint); color: var(--accent); }
+.chip.new { box-shadow: 0 0 0 2px var(--accent); }
+.meta { color: var(--muted); font-size: 12px; }
+.meta.warn { color: var(--warn); }
+
+.wrap { overflow: auto; background: var(--panel); border-top: 1px solid var(--line); }
+table { border-collapse: separate; border-spacing: 0; }
+th, td { padding: 8px 4px; vertical-align: top; }
+td { border-bottom: 1px solid var(--line); }
+thead th { position: sticky; top: 0; z-index: 2; background: var(--panel); box-shadow: 0 1px var(--line); font-size: 12px; font-weight: 600; text-align: left; white-space: nowrap;
+           font-variant-numeric: tabular-nums; }
+.pcol { position: sticky; left: 0; z-index: 1; width: 320px; min-width: 320px; max-width: 320px; padding: 8px 16px; background: var(--panel); }
+thead .pcol { z-index: 3; }
+.prompt { display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; cursor: pointer; }
+.prompt.open { -webkit-line-clamp: unset; }
+.idx { margin-right: 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+td img, .missing { display: block; width: var(--thumb); border-radius: 8px; background: var(--field); }
+td img { height: auto; cursor: zoom-in; transition: filter .15s; }
+td img:hover { filter: brightness(1.08); }
+.missing { aspect-ratio: 1; }
+.empty { padding: 40px 16px; border: 0; color: var(--muted); }
+
+#lb { position: fixed; inset: 0; z-index: 10; display: none; grid-template-rows: minmax(0, 1fr) auto auto; background: rgba(10, 10, 10, .92); color: #eee; cursor: zoom-out; animation: fade .15s; }
+#lb.show { display: grid; }
+#lb img { width: calc(100% - 32px); height: calc(100% - 16px); margin: 16px 16px 0; object-fit: contain; min-height: 0; }
+#lb .cap { justify-self: center; max-width: 100ch; max-height: 30vh; padding: 16px 24px 24px; overflow: auto; line-height: 1.6; white-space: pre-wrap; }
+#lb .hint { margin-left: 8px; color: #aaa; }
+#lb nav { display: none; }
+
+/* small screens: each prompt sits above its images, which all scroll sideways together */
+@media (max-width: 900px), (max-height: 500px) {
+  header h1 { flex: 1; }
+  header label, #filter { order: 1; flex: 1 0 100%; }
+  header label:nth-of-type(3), header label:nth-of-type(4) { flex-basis: 40%; }
+  header label > * { flex: 1; width: 0 !important; max-width: none !important; }
+  .bar { flex-wrap: wrap; gap: 8px; }
+  .steps { flex: 1 0 100%; }
+  .chip { height: 36px; border-radius: 18px; padding: 0 14px; font-size: 13px; }
+  .meta { overflow-wrap: anywhere; min-width: 0; }
+  table, tbody, tr { display: block; }
+  table { width: max-content; min-width: 100%; }
+  thead { display: none; }
+  tr { padding-bottom: 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { display: inline-block; border: 0; }
+  td:nth-child(2) { padding-left: 16px; }
+  td[data-step]::before { content: attr(data-step); display: block; color: var(--muted); font-size: 12px; }
+  .pcol { display: block; width: 100vw; min-width: 0; max-width: none; padding-top: 12px; white-space: normal; }
+  .prompt { -webkit-line-clamp: 3; }
+  .empty { white-space: normal; }
+  #lb .hint { display: none; }
+  #lb nav { display: flex; justify-content: center; gap: 12px; padding: 12px; }
+  #lb nav button { width: 56px; background: rgba(255, 255, 255, .14); }
+  #lb .cap { padding: 12px 16px 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Validation viewer</h1>
+  <label>Logs <input id="logs" type="text" value="logs" /></label>
+  <label>Run <select id="run"></select></label>
+  <label>Weights <select id="ema"><option value="raw">raw</option><option value="ema">EMA</option></select></label>
+  <label>Size <input id="size" type="range" min="96" max="512" step="16" value="192" /></label>
+  <input id="filter" type="search" placeholder="Filter prompts…" />
+  <label title="used when a run has no images/prompts.txt">Fallback prompts <input id="prompts" type="text" placeholder="optional .txt" /></label>
+  <button id="refresh" class="tint">Refresh</button>
+</header>
+<div class="bar"><div id="steps" class="steps"></div><span id="meta" class="meta"></span></div>
+<div class="wrap"><table id="grid"></table></div>
+
+<div id="lb" role="dialog" aria-modal="true">
+  <img id="lbimg" alt="" />
+  <div class="cap" id="lbcap"></div>
+  <nav>
+    <button data-move="-1,0" aria-label="Previous step">←</button>
+    <button data-move="1,0" aria-label="Next step">→</button>
+    <button data-move="0,-1" aria-label="Previous prompt">↑</button>
+    <button data-move="0,1" aria-label="Next prompt">↓</button>
+  </nav>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const st = { runs: [], run: null, prompts: [], promptsPath: null, hidden: new Set(), known: new Set(), fresh: new Set(), lb: null };
+
+
+function visibleSteps() {
+  const ema = $("ema").value === "ema";
+  return (st.run?.steps || []).filter((s) => s.ema === ema);
+}
+
+function shownSteps() {
+  return visibleSteps().filter((s) => !st.hidden.has(s.dir));
+}
+
+function numRows() {
+  return Math.max(st.prompts.length, ...visibleSteps().map((s) => s.files.length), 0);
+}
+
+function imgUrl(step, row) {
+  const file = step.files[row];
+  return file ? `/file?path=${encodeURIComponent(`${st.root}/${st.run.id}/images/${step.dir}/${file}`)}` : null;
+}
+
+function renderChips() {
+  const el = $("steps");
+  el.innerHTML = "";
+  for (const s of visibleSteps()) {
+    const chip = document.createElement("button");
+    chip.className = "chip" + (st.hidden.has(s.dir) ? "" : " on") + (st.fresh.has(s.dir) ? " new" : "");
+    chip.textContent = s.step.toLocaleString();
+    chip.title = `${s.dir} · ${s.files.length} images · click to toggle, shift-click to show only this`;
+    chip.onclick = (e) => {
+      if (e.shiftKey) {
+        visibleSteps().forEach((x) => st.hidden.add(x.dir));
+        st.hidden.delete(s.dir);
+      } else if (st.hidden.has(s.dir)) st.hidden.delete(s.dir);
+      else st.hidden.add(s.dir);
+      st.fresh.delete(s.dir);
+      render();
+    };
+    el.appendChild(chip);
+  }
+}
+
+function render() {
+  renderChips();
+  const steps = shownSteps();
+  const grid = $("grid");
+  const q = $("filter").value.trim().toLowerCase();
+  const rows = numRows();
+
+  const meta = $("meta");
+  const counts = new Set(visibleSteps().map((s) => s.files.length));
+  const mismatch = st.prompts.length && [...counts].some((c) => c !== st.prompts.length);
+  meta.className = "meta" + (mismatch || !st.prompts.length ? " warn" : "");
+  meta.textContent = !st.prompts.length
+    ? "No prompts: this run has no images/prompts.txt, and no fallback is set"
+    : `${st.prompts.length} prompts from ${st.promptsPath}` + (mismatch ? ` · image count differs: ${[...counts].join("/")}` : "");
+
+  if (!st.run || !visibleSteps().length) {
+    grid.innerHTML = `<tr><td class="empty">No ${$("ema").value === "ema" ? "EMA " : ""}validation images in this run yet.</td></tr>`;
+    return;
+  }
+
+  const head = `<thead><tr><th class="pcol">Prompt</th>${steps.map((s) => `<th>step ${s.step.toLocaleString()}</th>`).join("")}</tr></thead>`;
+  let body = "<tbody>";
+  for (let r = 0; r < rows; r++) {
+    const prompt = st.prompts[r] ?? "";
+    if (q && !prompt.toLowerCase().includes(q)) continue;
+    body += `<tr><td class="pcol"><div class="prompt" data-row="${r}"><span class="idx">#${r}</span>${escapeHtml(prompt || "(no prompt)")}</div></td>`;
+    for (const s of steps) {
+      const url = imgUrl(s, r);
+      body += url ? `<td data-step="step ${s.step.toLocaleString()}"><img loading="lazy" src="${url}" data-row="${r}" data-dir="${s.dir}" alt="" /></td>` : `<td><div class="missing"></div></td>`;
+    }
+    body += "</tr>";
+  }
+  grid.innerHTML = head + body + "</tbody>";
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+// ---- lightbox: ←/→ step, ↑/↓ prompt, Esc closes ----
+function openLb(row, dir) {
+  st.lb = { row, dir };
+  $("lb").classList.add("show");
+  drawLb();
+}
+
+function drawLb() {
+  const steps = shownSteps();
+  const step = steps.find((s) => s.dir === st.lb.dir) || steps[0];
+  if (!step) return;
+  st.lb.dir = step.dir;
+  $("lbimg").src = imgUrl(step, st.lb.row) || "";
+  $("lbcap").innerHTML = `<b>step ${step.step.toLocaleString()}${step.ema ? " (EMA)" : ""} · #${st.lb.row}</b>  ` +
+    `<span class="hint">←/→ step · ↑/↓ prompt · Esc close</span>\n${escapeHtml(st.prompts[st.lb.row] ?? "(no prompt)")}`;
+}
+
+function moveLb(dStep, dRow) {
+  const steps = shownSteps();
+  const i = steps.findIndex((s) => s.dir === st.lb.dir);
+  st.lb.dir = steps[Math.min(steps.length - 1, Math.max(0, i + dStep))].dir;
+  st.lb.row = Math.min(numRows() - 1, Math.max(0, st.lb.row + dRow));
+  drawLb();
+}
+
+$("grid").addEventListener("click", (e) => {
+  const img = e.target.closest("img");
+  if (img) return openLb(Number(img.dataset.row), img.dataset.dir);
+  const p = e.target.closest(".prompt");
+  if (p) p.classList.toggle("open");
+});
+$("lb").addEventListener("click", (e) => {
+  const move = e.target.dataset.move;
+  if (move) moveLb(...move.split(",").map(Number));
+  else $("lb").classList.remove("show");
+});
+document.addEventListener("keydown", (e) => {
+  if (!$("lb").classList.contains("show")) return;
+  const moves = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (e.key === "Escape") $("lb").classList.remove("show");
+  else if (moves[e.key]) { e.preventDefault(); moveLb(...moves[e.key]); }
+});
+
+// ---- data loading; Refresh picks up new steps from an ongoing run ----
+function fail(msg) {
+  $("meta").className = "meta warn";
+  $("meta").textContent = msg;
+}
+
+async function getJson(url) {
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+  return data;
+}
+
+async function loadPrompts() {
+  st.prompts = [];
+  st.promptsPath = null;
+  if (!st.run) return;
+  const qs = new URLSearchParams({ logs: $("logs").value.trim(), run: st.run.id, prompts: $("prompts").value.trim() });
+  const data = await getJson(`/api/val/prompts?${qs}`);
+  st.prompts = data.prompts;
+  st.promptsPath = data.path;
+}
+
+async function refresh(initial = false) {
+  const logs = $("logs").value.trim();
+  if (!logs) return fail("Type a logs folder (e.g. logs/test)");
+  let runs;
+  try {
+    const data = await getJson(`/api/val/runs?${new URLSearchParams({ logs })}`);
+    st.root = data.root;
+    runs = data.runs;
+  } catch (e) { return fail(e.message); }
+  st.runs = runs;
+  const sel = $("run");
+  const current = sel.value;
+  sel.innerHTML = runs.map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.id)}</option>`).join("");
+  if (runs.some((r) => r.id === current)) sel.value = current;
+  const prevRun = st.run;
+  st.run = runs.find((r) => r.id === sel.value) || null;
+
+  // mark steps that appeared since the last poll
+  for (const s of st.run?.steps || []) {
+    const key = `${st.run.id}/${s.dir}`;
+    if (!initial && prevRun?.id === st.run.id && !st.known.has(key)) st.fresh.add(s.dir);
+    st.known.add(key);
+  }
+  try {
+    if (initial || prevRun?.id !== st.run?.id) await loadPrompts();
+  } catch (e) { render(); return fail(e.message); }
+  render();
+}
+
+$("run").addEventListener("change", async () => {
+  st.hidden.clear();
+  st.fresh.clear();
+  st.run = st.runs.find((r) => r.id === $("run").value) || null;
+  try { await loadPrompts(); } catch (e) { render(); return fail(e.message); }
+  render();
+});
+$("ema").addEventListener("change", render);
+$("filter").addEventListener("input", render);
+$("size").addEventListener("input", () => {
+  document.documentElement.style.setProperty("--thumb", `${$("size").value}px`);
+});
+
+$("refresh").addEventListener("click", () => refresh(false));
+for (const id of ["logs", "prompts"]) {
+  $(id).addEventListener("change", () => {
+    if (id === "logs") { st.run = null; st.hidden.clear(); st.fresh.clear(); st.known.clear(); }
+    refresh(true);
+  });
+}
+refresh(true);
+</script>
+</body>
+</html>

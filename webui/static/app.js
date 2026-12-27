@@ -1,851 +1,507 @@
-const ui = {
-  modelSelect: document.getElementById("model"),
-  loadModelBtn: document.getElementById("load_model"),
-  qkFp8Input: document.getElementById("qk_fp8"),
-  modelStatus: document.getElementById("model_status"),
-  vramStatus: document.getElementById("vram_status"),
-  numStepsInput: document.getElementById("num_steps"),
-  cfgScaleInput: document.getElementById("cfg_scale"),
-  promptInput: document.getElementById("prompt"),
-  negPromptInput: document.getElementById("neg_prompt"),
-  widthInput: document.getElementById("width"),
-  heightInput: document.getElementById("height"),
-  seedInput: document.getElementById("seed"),
-  generateBtn: document.getElementById("generate"),
-  outputImage: document.getElementById("output_image"),
-  outputMeta: document.getElementById("output_meta"),
-  progressWrap: document.getElementById("progress_wrap"),
-  progressFill: document.getElementById("progress_fill"),
-  progressText: document.getElementById("progress_text"),
-  copyOutputBtn: document.getElementById("copy_output"),
-  saveOutputBtn: document.getElementById("save_output"),
-  shelf: document.getElementById("image_shelf"),
-  inputStackEl: document.getElementById("input_stack"),
-  importBtn: document.getElementById("import_btn"),
-  fileInput: document.getElementById("file_input"),
-  status: document.getElementById("status"),
-  urlInput: document.getElementById("image_url"),
-  loadUrlBtn: document.getElementById("load_url"),
-  importServerBtn: document.getElementById("import_server"),
-  preview: document.getElementById("image_preview"),
-  previewImage: document.getElementById("preview_image"),
-  previewPrev: document.getElementById("preview_prev"),
-  previewNext: document.getElementById("preview_next"),
-  previewLabel: document.getElementById("preview_label"),
+const $ = (id) => document.getElementById(id);
+const SETTINGS = ["prompt", "neg_prompt", "width", "height", "num_steps", "cfg_scale", "seed"]; // input ids and /generate fields
+
+const st = {
+  server: {}, // active_model, active_fp8, lora: mirrors the server, updated from every /model and /lora response
+  busy: null, // "model" | "lora" | "generate"
+  loraError: "", // shown until the next successful LoRA action
+  defaults: {},
+  groups: [],
+  shelf: [], // {url, filename, saved, blob}: images on the server get their blob when first needed
+  inputs: [], // shelf items
+  results: [], // {url, filename, blob, settings, inputs, note}, newest first
+  current: null, // the result on stage
+  original: "", // prompt before the last upsampling
+  preview: { items: [], i: 0 },
+  counters: {},
 };
 
-/**
- * @typedef {{ num_steps?: number, cfg_scale?: number }} ModelDefaults
- * @typedef {{ id: string, filename: string, blob: Blob, url: string, saved: boolean, error: string }} ShelfItem
- * @typedef {{ id: string, src: string, label: string }} PreviewItem
- */
-const state = {
-  /** @type {{ [modelName: string]: ModelDefaults }} */
-  modelDefaults: {},
-  /** @type {ShelfItem[]} */
-  shelfImages: [],
-  /** @type {string[]} */
-  inputStack: [],
-  /** @type {Blob | null} */
-  latestOutputBlob: null,
-  /** @type {number} */
-  shelfIdCounter: 0,
-  /** @type {PreviewItem[]} */
-  previewItems: [],
-  /** @type {number} */
-  previewIndex: -1,
-  /** @type {string | null} */
-  activeRenameId: null,
-  /** @type {{ [prefix: string]: number }} */
-  nameCounters: {},
-};
+function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+const icon = (name) => `<svg><use href="#i-${name}" /></svg>`;
+const basename = (path) => path.split(/[\\/]/).pop() || path;
 
-function base64ToBlob(base64, mimeType) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1)
-    bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type: mimeType });
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", isError);
+  clearTimeout(setStatus.timer);
+  setStatus.timer = setTimeout(() => { $("status").textContent = ""; }, isError ? 8000 : 3200);
 }
 
-function hideProgress() {
-  ui.progressWrap.classList.add("hidden");
-  ui.progressFill.style.width = "0%";
-  ui.progressText.textContent = "";
+// fetch that throws the server's message; fields are sent as a form
+async function api(url, method = "GET", fields = null) {
+  let body;
+  if (fields) {
+    body = new FormData();
+    const { images = [], ...rest } = fields;
+    for (const [key, value] of Object.entries(rest)) body.append(key, value);
+    for (const { blob, filename } of images) body.append("images", blob, filename);
+  }
+  const res = await fetch(url, { method, body });
+  if (res.ok) return res;
+  const text = await res.text();
+  let detail;
+  try { detail = JSON.parse(text).detail; } catch {}
+  throw new Error(typeof detail === "string" ? detail : text || `Request failed (${res.status})`);
+}
+const json = async (...args) => (await api(...args)).json();
+
+// a click handler that reports its errors
+function on(id, fn, event = "click") {
+  $(id).addEventListener(event, async (e) => {
+    try { await fn(e); } catch (err) { setStatus(err.message, true); }
+  });
 }
 
-function setStatus(message, isError = false) {
-  ui.status.textContent = message;
-  ui.status.classList.toggle("error", isError);
-  ui.status.classList.remove("visible", "pop");
-  void ui.status.offsetWidth;
-  ui.status.classList.toggle("visible", Boolean(message));
-  ui.status.classList.add("pop");
-  if (!message) return;
-  clearTimeout(setStatus._hideTimer);
-  setStatus._hideTimer = setTimeout(() => {
-    ui.status.classList.remove("visible");
-  }, 3200);
+// ---- model and LoRA ----
+const variant = () => st.groups.find((g) => g.name === $("model").value)?.variants[$("variant").value];
+const loraText = (lora) => `${basename(lora.path)} · ×${lora.scale}${lora.use_ema ? " · EMA" : ""}`;
+
+function renderVariants(active) {
+  const variants = st.groups.find((g) => g.name === $("model").value)?.variants || [];
+  $("variant").innerHTML = variants.map((v, i) => `<option value="${i}">${esc(v.label)}</option>`).join("");
+  $("variant").value = Math.max(0, variants.findIndex((v) => v.model === active?.active_model && v.fp8 === active?.active_fp8));
 }
 
-function getUniqueFilename(prefix, ext) {
-  const existing = new Set(state.shelfImages.map((item) => item.filename));
-  let counter = state.nameCounters[prefix] || 0;
-  let candidate = "";
-  do {
-    counter += 1;
-    candidate = `${prefix}${String(counter).padStart(4, "0")}.${ext}`;
-  } while (existing.has(candidate));
-  state.nameCounters[prefix] = counter;
-  return candidate;
-}
-
-async function copyBlobToClipboard(blob) {
-  const type = blob.type || "image/png";
-  try {
-    const item = new ClipboardItem({ [type]: blob });
-    await navigator.clipboard.write([item]);
-    return;
-  } catch (err) {
-    const pngBlob = await convertBlobToPng(blob);
-    const item = new ClipboardItem({ "image/png": pngBlob });
-    await navigator.clipboard.write([item]);
+function applyDefaults() {
+  for (const [id, value] of Object.entries(st.defaults[variant()?.model] || {})) {
+    if (["num_steps", "cfg_scale"].includes(id)) $(id).value = value;
   }
 }
 
-async function convertBlobToPng(blob) {
-  if (blob.type === "image/png") return blob;
+function setBadge(id, text, kind) {
+  $(id).textContent = $(id).title = text;
+  $(id).dataset.kind = kind;
+}
+
+function renderControls() {
+  const { server: { active_model: model, active_fp8: fp8, lora }, busy, loraError } = st;
+  if (busy === "model") setBadge("model_badge", "Loading…", "busy");
+  else setBadge("model_badge", model ? model + (fp8 ? " · Block FP8" : "") : "Not loaded", model ? "ok" : "none");
+
+  if (busy === "lora" || (busy === "model" && lora)) setBadge("lora_badge", "Loading…", "busy");
+  else if (lora) setBadge("lora_badge", loraText(lora), "ok");
+  else setBadge("lora_badge", loraError ? "Failed" : "None", loraError ? "error" : "none");
+
+  const trainedOn = lora?.trained_on && lora.trained_on !== model ? ` · trained on ${lora.trained_on}` : "";
+  $("lora_detail").textContent = lora ? `${lora.num_layers} layers${trainedOn}` : loraError || (model ? "" : "Load a model first");
+  $("lora_detail").classList.toggle("error", !lora && !!loraError);
+
+  const path = $("lora_path").value.trim();
+  $("load_model").textContent = model && variant()?.model === model && variant().fp8 === fp8 ? "Reload model" : "Load model";
+  $("load_lora").textContent = lora && lora.path === path ? "Reload LoRA" : "Load LoRA";
+  for (const id of ["model", "variant", "load_model", "qk_fp8", "lora_scale", "lora_ema"]) $(id).disabled = !!busy;
+  $("load_lora").disabled = busy || !model || !path;
+  $("unload_lora").disabled = busy || !lora;
+  $("generate").disabled = busy || !model;
+  $("generate").textContent = busy === "generate" ? "Generating…" : model ? "Generate" : "Load a model to generate";
+}
+
+function applyServer({ active_model, active_fp8, lora }) {
+  st.server = { active_model, active_fp8, lora };
+  if (lora) {
+    $("lora_scale").value = lora.scale;
+    $("lora_ema").checked = lora.use_ema;
+  }
+  renderControls();
+}
+
+// the server may have dropped the old model or LoRA before failing, so a failure re-reads its state
+async function runBusy(kind, fn) {
+  st.busy = kind;
+  renderControls();
+  try {
+    await fn();
+  } catch (err) {
+    if (kind === "lora") st.loraError = err.message;
+    await json("/models").then(applyServer, () => {});
+    throw err;
+  } finally {
+    st.busy = null;
+    renderControls();
+  }
+}
+
+on("model", () => { renderVariants(); applyDefaults(); renderControls(); }, "change");
+on("variant", () => { applyDefaults(); renderControls(); }, "change");
+on("load_model", () => runBusy("model", async () => {
+  const { model, fp8 } = variant();
+  const data = await json(`/model/${encodeURIComponent(model)}?fp8=${fp8}`, "POST");
+  const lora = data.prev_lora && basename(data.prev_lora.path);
+  st.loraError = data.lora_error ? `Dropped ${lora} on model switch: ${data.lora_error}` : "";
+  applyServer(data);
+  setStatus(st.loraError || `Model loaded: ${model}${lora ? ` · LoRA ${lora} re-applied` : ""}`, !!st.loraError);
+}));
+on("qk_fp8", async (e) => {
+  try {
+    await api(`/attention/${e.target.checked ? "qk-fp8" : "pt"}`, "POST");
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    throw err;
+  }
+}, "change");
+
+async function loadLora() {
+  const path = $("lora_path").value.trim();
+  if (!path || !st.server.active_model || st.busy) return;
+  await runBusy("lora", async () => {
+    const data = await json("/lora", "POST", { path, scale: $("lora_scale").value, use_ema: $("lora_ema").checked });
+    st.loraError = "";
+    applyServer(data);
+    setStatus(`LoRA loaded: ${loraText(data.lora)}`);
+  });
+}
+on("load_lora", loadLora);
+on("lora_path", (e) => { if (e.key === "Enter") return loadLora(); }, "keydown");
+on("lora_path", renderControls, "input");
+on("lora_ema", () => { if (st.server.lora) return loadLora(); }, "change"); // EMA has different weights
+on("lora_scale", async (e) => {
+  if (!st.server.lora) return; // used on next load
+  try {
+    applyServer(await json("/lora/scale", "POST", { scale: e.target.value }));
+  } catch (err) {
+    e.target.value = st.server.lora.scale;
+    throw err;
+  }
+}, "change");
+on("unload_lora", () => runBusy("lora", async () => {
+  const data = await json("/lora", "DELETE");
+  st.loraError = "";
+  applyServer(data);
+}));
+document.addEventListener("click", (e) => { if (!$("setup").contains(e.target)) $("setup").open = false; });
+
+// ---- shelf and input images ----
+const blobOf = async (item) => (item.blob ??= await (await api(item.url)).blob());
+
+function uniqueName(prefix, ext) {
+  let name;
+  do {
+    st.counters[prefix] = (st.counters[prefix] || 0) + 1;
+    name = `${prefix}${String(st.counters[prefix]).padStart(4, "0")}.${ext}`;
+  } while (st.shelf.some((it) => it.filename === name));
+  return name;
+}
+
+function addToShelf(blob, filename) {
+  st.shelf.unshift({ url: URL.createObjectURL(blob), filename, blob, saved: false });
+  renderShelf();
+}
+
+function renderShelf() {
+  $("shelf").innerHTML = st.shelf.map((it, i) => `
+    <div class="item" data-i="${i}">
+      <div class="thumb">
+        <img src="${esc(it.url)}" alt="" loading="lazy" />
+        <div class="acts">
+          <button data-act="add" title="Add to input images">${icon("plus")}</button>
+          <button data-act="save" ${it.saved ? `title="Saved on server" disabled>${icon("check")}` : `title="Save to server">${icon("save")}`}</button>
+          <button data-act="copy" title="Copy">${icon("copy")}</button>
+          <button data-act="remove" title="Remove from shelf">${icon("x")}</button>
+        </div>
+      </div>
+      <input value="${esc(it.filename)}" title="${esc(it.filename)}" aria-label="Filename" spellcheck="false" />
+      <span class="size"></span>
+    </div>`).join("");
+}
+
+function renderInputs() {
+  $("inputs").innerHTML = st.inputs.map((it, i) => `
+    <div class="item" data-i="${i}" title="${esc(it.filename)}">
+      <div class="thumb">
+        <img src="${esc(it.url)}" alt="${esc(it.filename)}" />
+        <div class="acts"><button data-act="remove" title="Remove from inputs">${icon("x")}</button></div>
+      </div>
+      <span class="size"></span>
+    </div>`).join("");
+}
+
+// load events don't bubble, so listen in the capture phase
+for (const id of ["shelf", "inputs"]) {
+  $(id).addEventListener("load", ({ target }) => {
+    target.closest(".item").querySelector(".size").textContent = `${target.naturalWidth}×${target.naturalHeight}`;
+  }, true);
+}
+
+on("shelf", async (e) => {
+  const item = st.shelf[e.target.closest(".item")?.dataset.i];
+  if (e.target.tagName === "IMG") return openPreview(item);
+  const act = e.target.dataset.act;
+  if (act === "add") {
+    st.inputs.push(item);
+    renderInputs();
+  } else if (act === "save") {
+    await api("/image", "POST", { file: new File([await blobOf(item)], item.filename) });
+    item.saved = true;
+    renderShelf();
+  } else if (act === "copy") {
+    await copyImage(await blobOf(item));
+  } else if (act === "remove") {
+    URL.revokeObjectURL(item.url);
+    st.shelf = st.shelf.filter((it) => it !== item);
+    st.inputs = st.inputs.filter((it) => it !== item);
+    renderShelf();
+    renderInputs();
+  }
+});
+on("shelf", (e) => {
+  const item = st.shelf[e.target.closest(".item").dataset.i];
+  const name = e.target.value.trim();
+  const taken = st.shelf.some((it) => it !== item && it.filename === name);
+  if (name && !taken) item.filename = name;
+  e.target.value = item.filename;
+  renderInputs();
+  if (taken) throw new Error(`${name} already exists`);
+}, "change");
+on("shelf", (e) => {
+  if (e.key === "Escape") e.target.value = st.shelf[e.target.closest(".item").dataset.i].filename;
+  if (e.target.tagName === "INPUT" && ["Enter", "Escape"].includes(e.key)) e.target.blur();
+}, "keydown");
+on("inputs", (e) => {
+  const i = e.target.closest(".item")?.dataset.i;
+  if (e.target.tagName === "IMG") return openPreview(st.inputs[i]);
+  if (e.target.dataset.act !== "remove") return;
+  st.inputs.splice(i, 1);
+  renderInputs();
+});
+
+// adds files that are new on the server, and marks deleted ones as unsaved
+async function importFromServer() {
+  const names = (await json("/image")).map((it) => it.filename);
+  for (const it of st.shelf) if (!names.includes(it.filename)) it.saved = false;
+  for (const filename of names) {
+    if (st.shelf.some((it) => it.filename === filename)) continue;
+    st.shelf.unshift({ url: `/image/${encodeURIComponent(filename)}`, filename, saved: true });
+  }
+  renderShelf();
+}
+on("import_server", importFromServer);
+on("import", () => $("file_input").click());
+on("file_input", (e) => {
+  for (const file of e.target.files) addToShelf(file, file.name);
+  e.target.value = "";
+}, "change");
+on("load_url", async () => {
+  const url = $("image_url").value.trim();
+  if (!url) return;
+  const blob = await (await api(`/proxy?url=${encodeURIComponent(url)}`)).blob();
+  const ext = (blob.type.split("/")[1] || "webp").replace("jpeg", "jpg");
+  const name = URL.canParse(url) && basename(new URL(url).pathname.replace(/\/+$/, "")).replace("/", "");
+  addToShelf(blob, !name ? uniqueName("url_", ext) : name.includes(".") ? name : `${name}.${ext}`);
+  $("image_url").value = "";
+});
+document.addEventListener("paste", (e) => {
+  const file = [...e.clipboardData.items].find((it) => it.type.startsWith("image/"))?.getAsFile();
+  if (!file) return;
+  addToShelf(file, uniqueName("paste_", file.type.split("/")[1]));
+  e.preventDefault();
+});
+
+// browsers only take PNG on the clipboard
+async function copyImage(blob) {
+  if (!navigator.clipboard) throw new Error("Browsers only allow copying over HTTPS or localhost. Long-press or right-click the image instead.");
   const bitmap = await createImageBitmap(blob);
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-  const ctx = canvas.getContext("2d");
-  ctx.drawImage(bitmap, 0, 0);
-  const out = await canvas.convertToBlob({ type: "image/png" });
-  bitmap.close();
-  return out;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": await canvas.convertToBlob({ type: "image/png" }) })]);
+  setStatus("Copied to clipboard");
 }
 
-// Populate model selector and apply defaults once.
-function applyDefaults(modelName) {
-  const defaults = state.modelDefaults[modelName] || {};
-  if (defaults.num_steps !== undefined) {
-    ui.numStepsInput.value = defaults.num_steps;
+// ---- full-size preview: steps through inputs, results and shelf ----
+function openPreview(item) {
+  const items = [...st.inputs, ...st.results, ...st.shelf];
+  st.preview = { items, i: items.indexOf(item) };
+  stepPreview(0);
+}
+
+function stepPreview(d) {
+  const { items } = st.preview;
+  const i = st.preview.i = (st.preview.i + d + items.length) % items.length;
+  $("preview").querySelector("img").src = items[i].url;
+  $("preview").querySelector("figcaption").textContent = `${items[i].filename} (${i + 1}/${items.length})`;
+  $("preview").hidden = false;
+}
+
+on("preview", (e) => {
+  if (e.target.dataset.step) stepPreview(Number(e.target.dataset.step));
+  else $("preview").hidden = true;
+});
+document.addEventListener("keydown", (e) => {
+  if ($("preview").hidden) return;
+  if (e.key === "Escape") $("preview").hidden = true;
+  const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (d) stepPreview(d);
+});
+
+// ---- prompt upsampler ----
+const withBlobs = (items) => Promise.all(items.map(async (it) => ({ filename: it.filename, blob: await blobOf(it) })));
+
+// where prompts are sent is always visible
+function renderUpsampler() {
+  const url = $("upsampler_url").value.trim();
+  const host = URL.canParse(url) ? new URL(url).host : url;
+  $("upsampler_summary").textContent = url ? `${host} · ${$("upsampler_model").value.trim() || "first model"}` : "Set up prompt upsampler";
+}
+on("upsampler", renderUpsampler, "input");
+
+on("upsample", async () => {
+  const original = $("prompt").value;
+  if (!original.trim()) throw new Error("Write a prompt first");
+  for (const [id, name] of [["upsampler_url", "server URL"], ["upsampler_instructions", "instructions"]]) {
+    if ($(id).value.trim()) continue;
+    $("upsampler").open = true;
+    $(id).focus();
+    throw new Error(`Enter the prompt upsampler's ${name} first`);
   }
-  if (defaults.cfg_scale !== undefined) {
-    ui.cfgScaleInput.value = defaults.cfg_scale;
-  }
-}
-
-async function addShelfItem(blob, filename, saved = false) {
-  const url = URL.createObjectURL(blob);
-
-  state.shelfImages.unshift({
-    id: `item_${++state.shelfIdCounter}`,
-    filename,
-    blob,
-    url,
-    saved,
-    error: "",
-  });
-
-  const row = buildShelfRow(state.shelfImages[0]);
-  ui.shelf.prepend(row);
-}
-
-// Pull shelf entries from server and add missing files.
-async function importFromServer() {
-  let data;
+  const label = $("upsample").querySelector("span");
+  $("upsample").disabled = $("prompt").readOnly = $("restore").disabled = true;
+  label.textContent = "Upsampling…";
   try {
-    const res = await fetch("/image");
-    if (!res.ok)
-      throw new Error("Import from server failed");
-    data = await res.json();
-  } catch (err) {
-    setStatus(err?.message || "Import from server failed", true);
-    return;
-  }
-  const existing = new Set(state.shelfImages.map((item) => item.filename));
-  const serverSet = new Set((data || []).map((item) => item.filename || item));
-  state.shelfImages.forEach((item) => {
-    if (item.saved && !serverSet.has(item.filename)) {
-      item.saved = false;
-    }
-  });
-  for (const item of data || []) {
-    const filename = item.filename || item;
-    if (!filename || existing.has(filename)) continue;
-    const imgRes = await fetch(`/image/${encodeURIComponent(filename)}`);
-    if (!imgRes.ok) continue;
-    const blob = await imgRes.blob();
-    await addShelfItem(blob, filename, true);
-  }
-}
-
-function buildShelfRow(item) {
-  const row = document.createElement("div");
-  row.className = "shelf-item";
-  row.dataset.id = item.id;
-
-  const img = document.createElement("img");
-  img.alt = item.filename;
-  img.dataset.id = item.id;
-
-  const meta = document.createElement("div");
-  meta.className = "shelf-meta";
-
-  const name = document.createElement("span");
-  name.className = "name";
-  name.textContent = item.filename;
-  name.dataset.action = "rename";
-
-  const size = document.createElement("span");
-  size.className = "size";
-  size.textContent = "—";
-  const updateSize = () => {
-    if (img.naturalWidth && img.naturalHeight) {
-      size.textContent = `${img.naturalWidth}x${img.naturalHeight}`;
-    }
-  };
-  img.addEventListener("load", updateSize);
-  img.src = item.url;
-  if (img.complete) {
-    updateSize();
-  }
-
-  meta.appendChild(name);
-  meta.appendChild(size);
-
-  const actions = document.createElement("div");
-  actions.className = "shelf-actions";
-
-  const addBtn = makeButton({ label: "Add", action: "add" });
-  const saveBtn = makeButton({
-    label: item.saved ? "Saved" : "Save",
-    action: "save",
-    disabled: item.saved,
-  });
-  const copyBtn = makeButton({ label: "Copy", action: "copy" });
-  const deleteBtn = makeButton({ label: "Remove", action: "delete" });
-  addBtn.dataset.id = item.id;
-  saveBtn.dataset.id = item.id;
-  copyBtn.dataset.id = item.id;
-  deleteBtn.dataset.id = item.id;
-
-  actions.appendChild(addBtn);
-  actions.appendChild(saveBtn);
-  actions.appendChild(copyBtn);
-  actions.appendChild(deleteBtn);
-
-  row.appendChild(img);
-  row.appendChild(meta);
-  if (item.error) {
-    const error = document.createElement("span");
-    error.className = "shelf-error";
-    error.textContent = item.error;
-    meta.appendChild(error);
-  }
-  row.appendChild(actions);
-  return row;
-}
-
-function makeButton({ label, action, disabled = false }) {
-  const button = document.createElement("button");
-  button.type = "button";
-  if (action) {
-    button.dataset.action = action;
-  }
-  button.textContent = label;
-  button.disabled = disabled;
-  return button;
-}
-
-function setShelfRowError(row, message) {
-  const meta = row.querySelector(".shelf-meta");
-  if (!meta) return;
-
-  let errorEl = meta.querySelector(".shelf-error");
-  if (!message) {
-    if (errorEl) {
-      errorEl.remove();
-    }
-    return;
-  }
-
-  if (!errorEl) {
-    errorEl = document.createElement("span");
-    errorEl.className = "shelf-error";
-    meta.appendChild(errorEl);
-  }
-  errorEl.textContent = message;
-}
-
-function startRename(nameEl) {
-  const row = nameEl.closest(".shelf-item");
-  const itemId = row?.dataset.id;
-  if (!itemId) return;
-
-  const item = state.shelfImages.find((entry) => entry.id === itemId);
-  if (!item) return;
-
-  if (state.activeRenameId && state.activeRenameId !== itemId) {
-    const existing = ui.shelf.querySelector(
-      `.shelf-item[data-id="${state.activeRenameId}"] [data-action="rename"]`,
-    );
-    if (existing) {
-      existing.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    }
-  }
-  state.activeRenameId = itemId;
-  nameEl.contentEditable = "true";
-  nameEl.spellcheck = false;
-  nameEl.dataset.originalName = item.filename;
-  nameEl.focus();
-  const selection = window.getSelection();
-  if (selection) {
-    const range = document.createRange();
-    range.selectNodeContents(nameEl);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-
-  const finish = (commit) => {
-    nameEl.removeEventListener("blur", onBlur);
-    nameEl.removeEventListener("keydown", onKeydown);
-    nameEl.contentEditable = "false";
-    nameEl.spellcheck = true;
-    state.activeRenameId = null;
-
-    const originalName = nameEl.dataset.originalName || item.filename;
-    delete nameEl.dataset.originalName;
-    let nextName = commit ? nameEl.textContent.trim() : originalName;
-    if (!nextName) {
-      nextName = originalName;
-    }
-    if (nextName !== item.filename) {
-      const duplicate = state.shelfImages.some(
-        (entry) => entry.filename === nextName && entry.id !== item.id,
-      );
-      if (duplicate) {
-        item.error = "Name already exists";
-        nextName = item.filename;
-      } else {
-        item.filename = nextName;
-        item.error = "";
-      }
-    }
-    nameEl.textContent = nextName;
-    setShelfRowError(row, item.error);
-    renderInputStack();
-  };
-
-  const onBlur = () => finish(true);
-  const onKeydown = (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      finish(true);
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      finish(false);
-    }
-  };
-
-  nameEl.addEventListener("blur", onBlur);
-  nameEl.addEventListener("keydown", onKeydown);
-}
-
-function buildInputRow(item, index) {
-  const row = document.createElement("div");
-  row.className = "stack-item";
-  row.dataset.index = index.toString();
-
-  const img = document.createElement("img");
-  img.alt = item.filename;
-  img.dataset.id = item.id;
-  const size = document.createElement("span");
-  size.className = "stack-size";
-  size.textContent = "—";
-  const updateSize = () => {
-    size.textContent = `${img.naturalWidth}x${img.naturalHeight}`;
-  };
-  img.addEventListener("load", updateSize);
-  img.src = item.url;
-  if (img.complete) {
-    updateSize();
-  }
-
-  const label = document.createElement("span");
-  label.textContent = item.filename;
-
-  const removeBtn = makeButton({ label: "Remove", action: "remove" });
-
-  row.appendChild(img);
-  row.appendChild(label);
-  row.appendChild(size);
-  row.appendChild(removeBtn);
-  return row;
-}
-
-// Render selected input images as a list.
-function renderInputStack() {
-  ui.inputStackEl.innerHTML = "";
-  state.inputStack.forEach((itemId, index) => {
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-    if (!item) return;
-    ui.inputStackEl.appendChild(buildInputRow(item, index));
-  });
-}
-
-ui.modelSelect.addEventListener("change", () => applyDefaults(ui.modelSelect.value));
-
-// Preview large image on click.
-function openPreview(itemId) {
-  state.previewItems = getPreviewItems();
-  state.previewIndex = state.previewItems.findIndex(
-    (entry) => entry.id === itemId,
-  );
-  if (state.previewIndex === -1) return;
-  renderPreview();
-}
-
-function closePreview() {
-  ui.previewImage.src = "";
-  ui.previewLabel.textContent = "";
-  ui.preview.classList.add("hidden");
-  state.previewItems = [];
-  state.previewIndex = -1;
-}
-ui.preview.addEventListener("click", (event) => {
-  if (event.target === ui.preview) closePreview();
-});
-
-function getPreviewItems() {
-  const items = [];
-  state.inputStack.forEach((itemId) => {
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-    if (item)
-      items.push({ id: item.id, src: item.url, label: item.filename });
-  });
-
-  if (ui.outputImage.src) {
-    items.push({ id: "output", src: ui.outputImage.src, label: "Output" });
-  }
-
-  state.shelfImages.forEach((item) => {
-    items.push({ id: item.id, src: item.url, label: item.filename });
-  });
-  return items;
-}
-
-function renderPreview() {
-  if (state.previewIndex < 0 || state.previewIndex >= state.previewItems.length) return;
-
-  const current = state.previewItems[state.previewIndex];
-  ui.previewImage.src = current.src;
-  const label = current.label || "Image";
-  ui.previewLabel.textContent = `${label} (${state.previewIndex + 1}/${state.previewItems.length})`;
-  ui.preview.classList.remove("hidden");
-}
-
-function stepPreview(delta) {
-  if (state.previewItems.length === 0) return;
-
-  const index = state.previewIndex + delta + state.previewItems.length;
-  state.previewIndex = index % state.previewItems.length;
-  renderPreview();
-}
-
-ui.previewPrev.addEventListener("click", (event) => { event.stopPropagation(); stepPreview(-1); });
-ui.previewNext.addEventListener("click", (event) => { event.stopPropagation(); stepPreview(1); });
-ui.outputImage.addEventListener("click", () => { if (ui.outputImage.src) openPreview("output"); });
-
-document.addEventListener("keydown", (event) => {
-  if (ui.preview.classList.contains("hidden")) return;
-
-  if (event.key === "ArrowLeft") stepPreview(-1);
-  else if (event.key === "ArrowRight") stepPreview(1);
-  else if (event.key === "Escape") closePreview();
-});
-
-// Shelf actions (add/delete) via event delegation.
-ui.shelf.addEventListener("click", async (event) => {
-  const img = event.target.closest("img");
-  const imgId = img?.dataset.id;
-  if (imgId) {
-    openPreview(imgId);
-    return;
-  }
-
-  const addBtn = event.target.closest('button[data-action="add"]');
-  if (addBtn) {
-    const itemId = addBtn.dataset.id;
-    if (!itemId) return;
-
-    state.inputStack.push(itemId);
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-
-    if (!item) return;
-    ui.inputStackEl.appendChild(buildInputRow(item, state.inputStack.length - 1));
-    return;
-  }
-  const saveBtn = event.target.closest('button[data-action="save"]');
-  if (saveBtn) {
-    const row = event.target.closest(".shelf-item");
-    const itemId = saveBtn.dataset.id;
-    if (!itemId) return;
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-    if (!item || item.saved) return;
-
-    const form = new FormData();
-    form.append("file", item.blob, item.filename);
-    const res = await fetch("/image", { method: "POST", body: form });
-    if (res.ok) {
-      item.saved = true;
-      item.error = "";
-      setStatus("");
-      saveBtn.textContent = "Saved";
-      saveBtn.disabled = true;
-      setShelfRowError(row, "");
-      return;
-    }
-    let errorText = "Save failed";
-    try {
-      const data = await res.json();
-      if (data.detail) {
-        errorText = data.detail;
-      }
-    } catch {
-      const text = await res.text();
-      if (text) {
-        errorText = text;
-      }
-    }
-    item.error = errorText;
-    setStatus(`Save failed: ${errorText}`, true);
-    setShelfRowError(row, errorText);
-    return;
-  }
-  const renameTarget = event.target.closest('[data-action="rename"]');
-  if (renameTarget) {
-    startRename(renameTarget);
-    return;
-  }
-  const copyBtn = event.target.closest('button[data-action="copy"]');
-  if (copyBtn) {
-    const row = event.target.closest(".shelf-item");
-    const itemId = copyBtn.dataset.id;
-    if (!itemId) return;
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-    if (!item) return;
-
-    try {
-      await copyBlobToClipboard(item.blob);
-      setStatus("Copied to clipboard");
-      if (item.error) {
-        item.error = "";
-        setShelfRowError(row, "");
-      }
-    } catch (err) {
-      item.error = err?.message || "Copy failed";
-      setStatus(item.error, true);
-      setShelfRowError(row, item.error);
-    }
-    return;
-  }
-  const deleteBtn = event.target.closest('button[data-action="delete"]');
-  if (!deleteBtn) return;
-
-  const row = event.target.closest(".shelf-item");
-  const itemId = deleteBtn.dataset.id;
-  if (!itemId) return;
-  const item = state.shelfImages.find((entry) => entry.id === itemId);
-  if (item) {
-    URL.revokeObjectURL(item.url);
-  }
-  state.shelfImages = state.shelfImages.filter((entry) => entry.id !== itemId);
-  state.inputStack = state.inputStack.filter((entry) => entry !== itemId);
-  row.remove();
-  renderInputStack();
-});
-
-// Input list actions via event delegation.
-ui.inputStackEl.addEventListener("click", (event) => {
-  const img = event.target.closest("img");
-  const imgId = img?.dataset.id;
-  if (imgId) {
-    openPreview(imgId);
-    return;
-  }
-  const removeBtn = event.target.closest('button[data-action="remove"]');
-  if (!removeBtn) return;
-
-  const row = event.target.closest(".stack-item");
-  const index = Number(row?.dataset.index);
-  if (Number.isNaN(index)) return;
-  state.inputStack = state.inputStack.filter((_, idx) => idx !== index);
-  row.remove();
-  Array.from(ui.inputStackEl.querySelectorAll(".stack-item")).forEach(
-    (el, idx) => {
-      el.dataset.index = idx.toString();
-    },
-  );
-});
-
-ui.loadUrlBtn.addEventListener("click", async () => {
-  if (!ui.urlInput.value) return;
-  let blob;
-  try {
-    const res = await fetch(`/proxy?url=${encodeURIComponent(ui.urlInput.value)}`);
-    if (!res.ok) throw new Error("Load URL failed");
-    blob = await res.blob();
-  } catch (err) {
-    setStatus(err?.message || "Load URL failed", true);
-    return;
-  }
-
-  const type = blob.type.split("/")[1] || "webp";
-  const ext = type === "jpeg" ? "jpg" : type;
-  let name = "";
-  try {
-    const parsed = new URL(ui.urlInput.value);
-    name = parsed.pathname.split("/").filter(Boolean).pop() || "";
-  } catch {
-    name = "";
-  }
-  if (!name) {
-    name = getUniqueFilename("url_", ext);
-  }
-  if (!name.includes(".")) {
-    name = `${name}.${ext}`;
-  }
-  await addShelfItem(blob, name);
-  ui.urlInput.value = "";
-});
-
-ui.importServerBtn.addEventListener("click", async () => { await importFromServer(); });
-
-ui.loadModelBtn.addEventListener("click", async () => {
-  ui.loadModelBtn.disabled = true;
-  ui.qkFp8Input.disabled = true;
-  ui.modelStatus.textContent = "Loading model...";
-  try {
-    const res = await fetch(`/model/${encodeURIComponent(ui.modelSelect.value)}`, { method: "POST" });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(text || "Load failed");
-    }
-    ui.modelStatus.textContent = `Loaded: ${ui.modelSelect.value}`;
-    setStatus("");
-  } catch (err) {
-    const message = err?.message || "Load failed";
-    ui.modelStatus.textContent = `Load failed: ${message}`;
-    setStatus(`Model load failed: ${message}`, true);
+    const { prompt } = await json("/upsample_prompt", "POST", {
+      prompt: original,
+      instructions: $("upsampler_instructions").value.trim(),
+      base_url: $("upsampler_url").value.trim(),
+      api_key: $("upsampler_key").value.trim(),
+      llm: $("upsampler_model").value.trim(),
+      images: await withBlobs(st.inputs),
+    });
+    st.original = original;
+    $("prompt").value = prompt;
+    $("restore").hidden = false;
   } finally {
-    ui.loadModelBtn.disabled = false;
-    ui.qkFp8Input.disabled = false;
+    $("upsample").disabled = $("prompt").readOnly = $("restore").disabled = false;
+    label.textContent = "Upsample prompt";
   }
 });
+on("restore", () => {
+  $("prompt").value = st.original;
+  $("restore").hidden = true;
+});
 
-ui.qkFp8Input.addEventListener("change", async () => {
-  const enabled = ui.qkFp8Input.checked;
-  const attentionImpl = enabled ? "qk-fp8" : "pt";
-  ui.qkFp8Input.disabled = true;
+// ---- generate and results ----
+function showResult(result) {
+  st.current = result;
+  $("message").hidden = true;
+  $("output").hidden = $("result_bar").hidden = false;
+  $("output").src = result.url;
+  $("output").style.setProperty("--ratio", result.ratio);
+  $("result_prompt").textContent = $("result_prompt").title = result.settings.prompt;
+  $("result_meta").textContent = result.note;
+  $("results").innerHTML = st.results.map((r, i) =>
+    `<div class="result" data-i="${i}" aria-current="${r === result}">
+      <button title="${esc(r.note)}"><img src="${r.url}" alt="Result ${st.results.length - i}" /></button>
+      <button class="remove" title="Remove">${icon("x")}</button>
+    </div>`).join("");
+}
+
+function removeResult(i) {
+  const [removed] = st.results.splice(i, 1);
+  URL.revokeObjectURL(removed.url);
+  if (st.results.length) return showResult(removed === st.current ? st.results[Math.min(i, st.results.length - 1)] : st.current);
+  st.current = null;
+  $("results").innerHTML = "";
+  $("output").hidden = $("result_bar").hidden = true;
+  $("message").innerHTML = `${icon("image")}Your image will appear here`;
+  $("message").classList.remove("error");
+  $("message").hidden = false;
+}
+
+on("generate", () => runBusy("generate", async () => {
+  const settings = Object.fromEntries(SETTINGS.map((id) => [id, $(id).value]));
+  settings.seed ||= String(Math.floor(Math.random() * 2 ** 31)); // picked here so that a result can be repeated
+  const inputs = [...st.inputs];
+  const { active_model, lora } = st.server;
+
+  const start = performance.now();
+  const seconds = () => `${((performance.now() - start) / 1000).toFixed(1)}s`;
+  const [bar, label] = $("progress").children;
+  let step = "Starting";
+  const tick = () => { label.textContent = `${step} · ${seconds()}`; };
+  const timer = setInterval(tick, 100);
+  bar.value = 0;
+  $("progress").hidden = false;
+  scrollTo({ top: 0, behavior: "smooth" }); // on small screens the image is above the controls
+  $("message").hidden = true;
+  tick();
+
   try {
-    const res = await fetch(`/attention/${attentionImpl}`, { method: "POST" });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(text || "Attention update failed");
-    }
-    const data = await res.json();
-    const suffix = data.updated_modules
-      ? ` on ${data.updated_modules} attention modules`
-      : " (will apply when a model is loaded)";
-    setStatus(`${enabled ? "Enabled QK-FP8" : "Restored PyTorch attention"}${suffix}`);
-  } catch (err) {
-    ui.qkFp8Input.checked = !enabled;
-    setStatus(err?.message || "Attention update failed", true);
-  } finally {
-    ui.qkFp8Input.disabled = false;
-  }
-});
-
-ui.importBtn.addEventListener("click", () => ui.fileInput.click());
-ui.fileInput.addEventListener("change", async () => {
-  for (const file of ui.fileInput.files || []) {
-    await addShelfItem(file, file.name || "upload");
-  }
-  ui.fileInput.value = "";
-});
-
-document.addEventListener("paste", async (event) => {
-  const items = event.clipboardData?.items || [];
-  const imageItem = Array.from(items).find((item) => item.type.startsWith("image/"));
-  if (!imageItem) return;
-
-  const file = imageItem.getAsFile();
-  if (!file) return;
-
-  const ext = file.type.split("/")[1] || "png";
-  const filename = getUniqueFilename("paste_", ext);
-  await addShelfItem(file, filename);
-  event.preventDefault();
-});
-
-// Save output back into the shelf.
-ui.saveOutputBtn.addEventListener("click", async () => {
-  if (!state.latestOutputBlob) return;
-  const filename = getUniqueFilename("generated_", "webp");
-  await addShelfItem(state.latestOutputBlob, filename);
-});
-
-// Run generation using current settings and selected inputs.
-ui.generateBtn.addEventListener("click", async () => {
-  ui.generateBtn.disabled = true;
-  ui.qkFp8Input.disabled = true;
-  ui.saveOutputBtn.disabled = true;
-  setStatus("");
-  ui.outputMeta.textContent = "Generating...";
-
-  ui.progressWrap.classList.remove("hidden");
-  ui.progressFill.style.width = "0%";
-  ui.progressText.textContent = "Starting...";
-
-  const prompt = ui.promptInput.value || "";
-  const negPrompt = ui.negPromptInput.value || "";
-  const width = Number(ui.widthInput.value);
-  const height = Number(ui.heightInput.value);
-  const numSteps = Number(ui.numStepsInput.value);
-  const cfgScale = Number(ui.cfgScaleInput.value);
-  const seed = ui.seedInput.value ? Number(ui.seedInput.value) : null;
-
-  const form = new FormData();
-  form.append("prompt", prompt);
-  form.append("neg_prompt", negPrompt);
-  form.append("width", String(width));
-  form.append("height", String(height));
-  form.append("num_steps", String(numSteps));
-  form.append("cfg_scale", String(cfgScale));
-  if (seed !== null) form.append("seed", String(seed));
-
-  state.inputStack.forEach((itemId) => {
-    const item = state.shelfImages.find((entry) => entry.id === itemId);
-    if (item) form.append("images", item.blob, item.filename);
-  });
-
-  let finished = false;
-  try {
-    const res = await fetch("/generate", { method: "POST", body: form });
-    if (!res.ok) throw new Error((await res.text()) || "Generation failed");
-    if (!res.body) throw new Error("empty response");
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      while (true) {
-        const newlineIndex = buffer.indexOf("\n");
-        if (newlineIndex === -1) break;
-
-        const line = buffer.slice(0, newlineIndex).trim();
-        buffer = buffer.slice(newlineIndex + 1);
-        if (!line) continue;
-
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-
+    const res = await api("/generate", "POST", { ...settings, images: await withBlobs(inputs) });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "", image;
+    for (let chunk; !(chunk = await reader.read()).done;) {
+      const lines = (buffer + chunk.value).split("\n");
+      buffer = lines.pop();
+      for (const msg of lines.map((line) => JSON.parse(line))) {
+        if (msg.type === "error") throw new Error(msg.message || "Generation failed");
+        if (msg.type === "done") image = msg;
         if (msg.type === "progress") {
-          const percent = Math.round((msg.step / msg.total) * 100);
-          ui.progressWrap.classList.remove("hidden");
-          ui.progressFill.style.width = `${percent}%`;
-          ui.progressText.textContent = `Step ${msg.step} of ${msg.total} (${percent}%)`;
-        } else if (msg.type === "done") {
-          const blob = base64ToBlob(msg.image_base64, "image/webp");
-          state.latestOutputBlob = blob;
-          if (ui.outputImage.src.startsWith("blob:")) {
-            URL.revokeObjectURL(ui.outputImage.src);
-          }
-          ui.outputImage.src = URL.createObjectURL(blob);
-          ui.outputMeta.textContent = `Generated ${msg.width}x${msg.height}`;
-          setStatus("");
-          hideProgress();
-          ui.saveOutputBtn.disabled = false;
-          finished = true;
-          break;
-        } else if (msg.type === "error") {
-          throw new Error(msg.message || "generation failed");
+          bar.value = msg.step / msg.total;
+          step = `Step ${msg.step} of ${msg.total}`;
         }
       }
-      if (finished) break;
     }
-
-    if (!finished) {
-      throw new Error("stream ended unexpectedly");
-    }
+    if (!image) throw new Error("The server closed the connection before the image was done");
+    const blob = await (await fetch(`data:image/webp;base64,${image.image_base64}`)).blob();
+    const note = [`${image.width}×${image.height}`, `seed ${settings.seed}`, `${settings.num_steps} steps`, `CFG ${settings.cfg_scale}`,
+      seconds(), active_model, lora && `LoRA ${loraText(lora)}`].filter(Boolean).join(" · ");
+    st.results.unshift({ url: URL.createObjectURL(blob), filename: "Output", ratio: image.width / image.height, blob, settings, inputs, note });
+    showResult(st.results[0]);
+    $("output").animate({ opacity: [0, 1] }, 250);
   } catch (err) {
-    const message = err?.message || "generation failed";
-    ui.outputMeta.textContent = `Error: ${message}`;
-    setStatus(`Generation failed: ${message}`, true);
-    hideProgress();
+    $("message").textContent = err.message;
+    $("message").classList.add("error");
+    $("message").hidden = false;
   } finally {
-    ui.generateBtn.disabled = false;
-    ui.qkFp8Input.disabled = false;
+    clearInterval(timer);
+    $("progress").hidden = true;
   }
+}));
+
+on("results", (e) => {
+  const i = e.target.closest(".result")?.dataset.i;
+  if (!i) return;
+  if (e.target.closest(".remove")) removeResult(Number(i));
+  else showResult(st.results[i]);
+});
+on("output", () => openPreview(st.current));
+on("copy_output", () => copyImage(st.current.blob));
+on("save_output", () => addToShelf(st.current.blob, uniqueName("generated_", "webp")));
+on("use_settings", () => {
+  if ($("prompt").readOnly) return; // being upsampled
+  for (const id of SETTINGS) $(id).value = st.current.settings[id];
+  st.inputs = st.current.inputs.filter((it) => st.shelf.includes(it));
+  renderInputs();
+  $("restore").hidden = true;
 });
 
-ui.copyOutputBtn.addEventListener("click", async () => {
-  if (!state.latestOutputBlob) {
-    setStatus("No output image to copy", true);
-    return;
-  }
-  try {
-    await copyBlobToClipboard(state.latestOutputBlob);
-    setStatus("Copied to clipboard");
-  } catch (err) {
-    setStatus(err?.message || "Copy failed", true);
-  }
-});
-
-// Initial load (models + shelf).
-(async () => {
-  const res = await fetch("/models");
-  const data = await res.json();
-  state.modelDefaults = data.defaults || {};
-  ui.qkFp8Input.checked = data.attention_impl === "qk-fp8";
-  ui.modelSelect.innerHTML = "";
-  data.models.forEach((name) => {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    ui.modelSelect.appendChild(opt);
-  });
-  if (data.active_model) {
-    ui.modelSelect.value = data.active_model;
-    ui.modelStatus.textContent = `Loaded: ${data.active_model}`;
-  } else {
-    ui.modelStatus.textContent = "No model loaded";
-  }
-  applyDefaults(ui.modelSelect.value);
-  await importFromServer();
-})();
-
-// VRAM status polling.
+// ---- start ----
 async function refreshVram() {
+  const gib = (bytes) => (bytes / 1024 ** 3).toFixed(2);
   try {
-    const res = await fetch("/vram");
-    if (!res.ok) {
-      ui.vramStatus.textContent = "VRAM: unavailable";
-      return;
-    }
-    const data = await res.json();
-    const toGiB = (bytes) => (bytes / (1024 ** 3)).toFixed(2);
-    ui.vramStatus.textContent = `VRAM used: ${toGiB(data.used_bytes)} / ${toGiB(data.total_bytes)} GiB`;
+    const { used_bytes, total_bytes } = await json("/vram");
+    $("vram").textContent = `VRAM ${gib(used_bytes)} / ${gib(total_bytes)} GiB`;
   } catch {
-    ui.vramStatus.textContent = "VRAM: unavailable";
+    $("vram").textContent = "VRAM unavailable";
   }
 }
 
+async function init() {
+  const data = await json("/models");
+  st.defaults = data.defaults;
+  st.groups = data.groups;
+  $("model").innerHTML = st.groups.map((g) => `<option>${esc(g.name)}</option>`).join("");
+  const group = st.groups.find((g) => g.variants.some((v) => v.model === data.active_model));
+  if (group) $("model").value = group.name;
+  renderVariants(data);
+  $("qk_fp8").checked = data.attention_impl === "qk-fp8";
+  $("lora_path").value = data.lora?.path || "";
+  $("setup").open = !data.active_model;
+
+  renderUpsampler();
+
+  applyServer(data);
+  applyDefaults();
+  await importFromServer();
+}
+init().catch((err) => setStatus(err.message, true));
 refreshVram();
 setInterval(refreshVram, 4000);
